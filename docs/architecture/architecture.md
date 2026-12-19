@@ -1,6 +1,6 @@
 # WarmConnect Architecture
 
-This document describes the inspected Phase 0 implementation and separates it from the proposed four-role platform. The diagrams reflect source code and build configuration; owner-reported AWS resources are identified as unverified from this workspace.
+This document describes the current Phase 1 implementation and separates it from the planned four-role platform. The diagrams reflect source code and build configuration; AWS account resources are not independently queried from this workspace.
 
 ## Application Architecture
 
@@ -16,13 +16,17 @@ flowchart TD
         DonationController["Donation Controller"]
         DonationService["Donation Service"]
         DonationRepository["Donation Repository Interface"]
-        MemoryRepository["In Memory Repository"]
     end
-    subgraph RuntimeStore["Current Runtime Storage"]
+    subgraph DefaultStore["Default Profile Storage"]
+        DynamoRepository["DynamoDB Donation Repository"]
+        DynamoClient["AWS SDK DynamoDB Client"]
+    end
+    subgraph LocalStore["Local Profile Storage"]
+        MemoryRepository["In Memory Repository"]
         DonationMap[("Concurrent Hash Map")]
     end
-    subgraph PlannedCloud["Owner Reported AWS Target"]
-        DonationsTable[("WarmConnectDonations Table")]
+    subgraph AwsStore["Configured AWS Table"]
+        DonationsTable[("WarmConnectDonations")]
     end
 
     Browser -->|"loads UI"| ReactUI
@@ -30,9 +34,11 @@ flowchart TD
     SpringAPI -->|"routes requests"| DonationController
     DonationController -->|"delegates"| DonationService
     DonationService -->|"uses interface"| DonationRepository
-    DonationRepository -->|"implemented by"| MemoryRepository
+    DonationRepository -->|"default profile"| DynamoRepository
+    DonationRepository -->|"local profile"| MemoryRepository
+    DynamoRepository -->|"AWS SDK calls"| DynamoClient
+    DynamoClient -->|"region ap-south-1"| DonationsTable
     MemoryRepository -->|"reads and writes"| DonationMap
-    SpringAPI -.->|"planned only; no client configured"| DonationsTable
 ```
 
 ### Technology Stack Summary
@@ -51,12 +57,12 @@ flowchart TD
 
 ### Data Storage & External Services
 
-The running application currently persists donations only in an in-memory `ConcurrentHashMap`; data is lost when the process restarts. The owner reports a DynamoDB table named `WarmConnectDonations`, with string partition key `donationId`, in `ap-south-1`. The Maven project includes DynamoDB and AWS authentication libraries, but no DynamoDB client, repository implementation, table/region configuration, or AWS call was found. The table and IAM setup were not independently queried or verified.
+The default Spring profile writes donations to the configured DynamoDB table through the AWS SDK v2 client. The `local` profile selects an in-memory `ConcurrentHashMap`; its data is lost when the process restarts. Configuration names `WarmConnectDonations` in `ap-south-1`, with `donationId` as the string partition key. Repository tests use a mocked client; the table and IAM setup were not independently queried or verified.
 
 ### Key Architectural Decisions
 
 - The backend separates controller, service, repository interface, and repository implementation.
-- `InMemoryDonationRepository` is the only repository implementation, so the repository abstraction does not currently provide durable storage.
+- `DynamoDBDonationRepository` is the default implementation; `InMemoryDonationRepository` is enabled only with the `local` profile.
 - The frontend remains the unmodified React/Vite starter; no routing, API service, role UI, or authentication integration is present.
 
 ## Component Relationships
@@ -73,15 +79,21 @@ flowchart LR
     end
     subgraph cDataAccess["Data Access"]
         cRepository["DonationRepository"]
+        cDynamoRepo["DynamoDBDonationRepository"]
         cMemory["InMemoryDonationRepository"]
         cMap[("Concurrent Hash Map")]
+        cDynamoClient["DynamoDbClient"]
+        cTable[("WarmConnectDonations")]
     end
 
     cApp -->|"HTTP request"| cController
     cController -->|"delegates"| cService
     cService -->|"calls"| cRepository
-    cRepository -->|"implemented by"| cMemory
+    cRepository -->|"default profile"| cDynamoRepo
+    cRepository -->|"local profile"| cMemory
     cMemory -->|"stores in"| cMap
+    cDynamoRepo -->|"calls"| cDynamoClient
+    cDynamoClient -->|"reads and writes"| cTable
 ```
 
 ### Component Inventory
@@ -94,7 +106,8 @@ flowchart LR
 | `DonationService` | Business logic | Spring service | Creates donation IDs, sets initial status/time, and delegates persistence |
 | `Donation` | Domain model | Mutable Java class | Donation data returned by the existing API |
 | `DonationRepository` | Data access | Interface | Defines save, find-by-ID, and list operations |
-| `InMemoryDonationRepository` | Data access | Spring repository | Stores donation objects in a process-local concurrent map |
+| `DynamoDBDonationRepository` | Data access | Spring repository | Persists donation attributes in the configured DynamoDB table |
+| `InMemoryDonationRepository` | Data access | Spring repository | Stores donation objects in a process-local concurrent map under the `local` profile |
 
 ## Current and Planned Scope
 
@@ -104,4 +117,4 @@ flowchart LR
 | Donor, Volunteer, Beneficiary, and Admin roles | Planned; no user or role model exists |
 | Beneficiary request submission | Planned; no request model or endpoint exists |
 | Admin approval before distribution | Planned; no approval or distribution workflow exists |
-| DynamoDB persistence | Planned; dependencies exist but no runtime integration exists |
+| DynamoDB persistence | Implemented as the default repository; live AWS access is not exercised by automated tests |

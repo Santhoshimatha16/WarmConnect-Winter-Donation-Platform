@@ -18,7 +18,7 @@ There is one backend application. No gateway, independently deployed business se
 | Backend `DonationController` | POST | `/api/donations` | JSON body `DonationRequest`; Jakarta validation applied | `201 Created`, JSON `Donation`; invalid input returns `400` using Spring's default error handling |
 | Backend `DonationController` | GET | `/api/donations` | None | `200 OK`, JSON list of `Donation` objects |
 
-The list is unpaginated and its order is not defined. It reads the in-memory repository, not DynamoDB. There is no API version prefix, dedicated response DTO, or project-defined error response contract.
+The list is unpaginated at the HTTP contract and its order is not defined. In the default profile it scans DynamoDB until all pages are read; with the `local` profile it reads the in-memory repository. There is no API version prefix, dedicated response DTO, or project-defined error response contract. Automated tests use a mocked DynamoDB client and do not read or write the live table.
 
 ## Proposed API Contracts - Not Implemented
 
@@ -61,7 +61,7 @@ No Spring Boot Actuator dependency, health endpoint, custom metrics, or manageme
 | Service | Web | Data access | Discovery | Gateway | Actuator | Cache | Metrics |
 |---|---|---|---|---|---|---|---|
 | Frontend | React/Vite | None | None | None | N/A | None | None |
-| Backend | Spring MVC | Repository interface with in-memory implementation | None | None | None | None | None |
+| Backend | Spring MVC | Repository interface; DynamoDB by default, in-memory with `local` profile | None | None | None | None | None |
 
 ## Service Communication Sequence - Current Donation Creation
 

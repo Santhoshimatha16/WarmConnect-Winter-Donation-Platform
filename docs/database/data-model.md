@@ -1,21 +1,21 @@
 # Data Model and DynamoDB Proposal
 
-The current application has one donation model and an in-memory repository. DynamoDB is an owner-reported target and a dependency, not an active persistence implementation in the inspected source.
+The current application has one donation model and a DynamoDB repository selected by default. The `local` Spring profile uses an in-memory repository instead. AWS table existence and IAM configuration remain owner-reported and were not checked against AWS.
 
 ## Database Configuration
 
 | Service / module | DB type | Profile | Driver / client | Connection | Migration tool |
 |---|---|---|---|---|---|
-| Backend runtime | In-memory Java map | Default | `ConcurrentHashMap`; no database driver | Process memory | None |
-| Reported target | DynamoDB | Not represented in application profiles | AWS SDK for Java 2.x DynamoDB and auth dependencies, version 2.31.54 | Owner reports table `WarmConnectDonations`, region `ap-south-1`, string partition key `donationId`; not verified against AWS | None found |
+| Backend default profile | DynamoDB | Default | AWS SDK for Java 2.x DynamoDB client, version 2.31.54 | `aws.region` and `aws.dynamodb.table-name` configure the owner-reported table `WarmConnectDonations` in `ap-south-1` | None found |
+| Backend `local` profile | In-memory Java map | `local` | `ConcurrentHashMap`; no database driver | Process memory | None |
 
-`application.properties` only sets the Spring application name. No DynamoDB client bean, endpoint, region, table name, credentials configuration, schema migration, or seed data was found in the repository. Credentials should be supplied through the AWS SDK credential provider chain or managed identity outside source control; credential values are intentionally not documented here.
+`DynamoDBConfig` builds a `DynamoDbClient` with the configured region and AWS SDK `DefaultCredentialsProvider`. Credentials are supplied outside source control by the SDK provider chain. No schema migration or seed data was found.
 
 ## Data Ownership per Service
 
 | Service | Tables / entities owned | ORM framework | Caching | Notes |
 |---|---|---|---|---|
-| Backend | `Donation` model; in-memory map | None | None | `InMemoryDonationRepository` is the only implementation |
+| Backend | `Donation` model; configured DynamoDB table by default | None | None | `DynamoDBDonationRepository` is default; `InMemoryDonationRepository` is local-profile only |
 | Frontend | None | None | None | No persistence or API client found |
 | Future beneficiary workflow | `BeneficiaryRequest` (proposed) | Not implemented | Not implemented | Proposed data shape below; no table/index is being created |
 
@@ -49,7 +49,7 @@ erDiagram
     }
 ```
 
-`Donation` is a plain mutable Java class; it has no ORM or DynamoDB annotations. The service generates UUID donation IDs, sets status to `AVAILABLE`, and records creation time. No formal entity relationship is implemented. `BeneficiaryRequest` fields are a planning sketch only; identity, delivery address, item constraints, decision details, and retention need product/security review.
+`Donation` is a plain mutable Java class; the low-level DynamoDB repository maps its fields explicitly. The service generates UUID donation IDs, sets status to `AVAILABLE`, and records creation time. No formal entity relationship is implemented. `BeneficiaryRequest` fields are a planning sketch only; identity, delivery address, item constraints, decision details, and retention need product/security review.
 
 ## Proposed DynamoDB Item Model and Access Patterns
 
@@ -76,17 +76,17 @@ The reported `donationId`-only key supports direct lookup by that key but does n
 
 | Service | Repository | Notable methods | Purpose |
 |---|---|---|---|
-| Backend | `DonationRepository` (`backend/src/main/java/com/warmconnect/repository/DonationRepository.java`) | `save(Donation)`, `findById(String)`, `findAll()` | Save, retrieve by ID, and list all in-memory donations |
+| Backend | `DynamoDBDonationRepository` (`backend/src/main/java/com/warmconnect/repository/DynamoDBDonationRepository.java`) | `save(Donation)`, `findById(String)`, `findAll()` | Put all donation fields, get by `donationId`, and scan every page of the configured table |
 
-There are no custom query methods, DynamoDB repository methods, batching, or transactional annotations.
+There are no custom query methods, batching, or transactional annotations. `findAll()` uses a DynamoDB Scan and follows `lastEvaluatedKey`; the public API currently returns the full list in one response.
 
 ## Caching Strategy
 
-No cache provider or cache annotations are configured. The `ConcurrentHashMap` is the repository's in-memory persistence store, not a separate cache in front of a durable database.
+No cache provider or cache annotations are configured. Under `local`, the `ConcurrentHashMap` is the repository's in-memory persistence store, not a separate cache in front of DynamoDB.
 
 ## Data Ownership Boundaries
 
-The current application has a single backend domain and no cross-service data access. The current repository is process-local. DynamoDB table existence, IAM permissions, encryption settings, and production access patterns are owner-reported and were not checked against AWS. Do not treat the AWS SDK dependencies as evidence that persistence is wired.
+The current application has a single backend domain and no cross-service data access. The default repository uses DynamoDB; the `local` repository is process-local. DynamoDB table existence, IAM permissions, encryption settings, and production access patterns were not checked against AWS.
 
 ### Data Classification & Sensitivity
 

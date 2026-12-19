@@ -3,6 +3,8 @@
 **Review date:** 2026-12-19
 **Scope:** Repository inspection, configuration/dependency review, secret-pattern scan, documentation, and local build/test verification. No application behavior or AWS resources were changed.
 
+> Historical Phase 0 snapshot. Phase 1 subsequently added DynamoDB integration; see [the Phase 1 guide](./database/phase1-dynamodb-integration.md) for the current configuration and verification steps.
+
 ## Summary
 
 The requested architecture, REST API, and proposed data-model documentation is now recorded in [architecture/architecture.md](./architecture/architecture.md), [api/rest-api.md](./api/rest-api.md), and [database/data-model.md](./database/data-model.md).
