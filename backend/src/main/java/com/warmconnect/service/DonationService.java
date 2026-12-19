@@ -54,12 +54,18 @@ public class DonationService {
     public Optional<Donation> updateDonation(
             String donationId,
             DonationRequest request) {
-        return donationRepository.updateDetails(
+        Optional<Donation> updated = donationRepository.updateDetails(
                 donationId,
                 request.donorName().trim(),
                 request.itemType().toUpperCase(Locale.ROOT),
                 request.quantity(),
                 request.pickupLocation().trim());
+        if (updated.isPresent() || donationRepository.findById(donationId).isEmpty()) {
+            return updated;
+        }
+        throw new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "Matched donation details cannot be changed");
     }
 
     public Optional<Donation> updateDonationStatus(

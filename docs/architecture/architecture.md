@@ -1,6 +1,6 @@
 # WarmConnect Architecture
 
-This document describes the current Phase 4 implementation and separates it from future platform capabilities. The diagrams reflect source code and build configuration; AWS account resources are not independently queried from this workspace.
+This document describes the current Phase 5 implementation and separates it from future platform capabilities. The diagrams reflect source code and build configuration; AWS account resources are not independently queried from this workspace.
 
 ## Application Architecture
 
@@ -24,11 +24,16 @@ flowchart TD
         AuthController["Auth Controller"]
         AuthService["Auth Service"]
         UserRepository["User Repository Interface"]
+        BeneficiaryRequestController["Beneficiary Request Controller"]
+        AdminBeneficiaryRequestController["Admin Request Controller"]
+        BeneficiaryRequestService["Beneficiary Request Service"]
+        BeneficiaryRequestRepository["Request Repository Interface"]
     end
     subgraph DefaultStore["Default Profile Storage"]
         DynamoRepository["DynamoDB Donation Repository"]
         DynamoUserRepository["DynamoDB User Repository"]
         DynamoVolunteerRepository["DynamoDB Volunteer Repository"]
+        DynamoBeneficiaryRequestRepository["DynamoDB Request Repository"]
         DynamoClient["AWS SDK DynamoDB Client"]
     end
     subgraph LocalStore["Local Profile Storage"]
@@ -38,11 +43,14 @@ flowchart TD
         UserMap[("Concurrent Hash Map")]
         MemoryVolunteerRepository["In Memory Volunteer Repository"]
         VolunteerMap[("Concurrent Hash Map")]
+        MemoryBeneficiaryRequestRepository["In Memory Request Repository"]
+        BeneficiaryRequestMap[("Concurrent Hash Map")]
     end
     subgraph AwsStore["Configured AWS Table"]
         DonationsTable[("WarmConnectDonations")]
         UsersTable[("WarmConnectUsers")]
         VolunteerTable[("WarmConnectVolunteers")]
+        BeneficiaryRequestsTable[("WarmConnectBeneficiaryRequests")]
     end
 
     Browser -->|"loads UI"| ReactUI
@@ -52,11 +60,16 @@ flowchart TD
     SecurityFilter -->|"permits or authorizes"| DonationController
     SecurityFilter -->|"permits or authorizes"| VolunteerController
     SecurityFilter -->|"permits or authorizes"| AdminVolunteerController
+    SecurityFilter -->|"permits or authorizes"| BeneficiaryRequestController
+    SecurityFilter -->|"permits or authorizes"| AdminBeneficiaryRequestController
     SpringAPI -->|"routes requests"| DonationController
     DonationController -->|"delegates"| DonationService
     DonationController -->|"admin status lifecycle"| VolunteerService
     VolunteerController -->|"delegates"| VolunteerService
     AdminVolunteerController -->|"delegates"| VolunteerService
+    BeneficiaryRequestController -->|"delegates"| BeneficiaryRequestService
+    AdminBeneficiaryRequestController -->|"delegates"| BeneficiaryRequestService
+    BeneficiaryRequestService -->|"uses interface"| BeneficiaryRequestRepository
     VolunteerService -->|"uses interface"| VolunteerRepository
     DonationService -->|"uses interface"| DonationRepository
     DonationRepository -->|"default profile"| DynamoRepository
@@ -67,15 +80,20 @@ flowchart TD
     UserRepository -->|"local profile"| MemoryUserRepository
     VolunteerRepository -->|"default profile"| DynamoVolunteerRepository
     VolunteerRepository -->|"local profile"| MemoryVolunteerRepository
+    BeneficiaryRequestRepository -->|"default profile"| DynamoBeneficiaryRequestRepository
+    BeneficiaryRequestRepository -->|"local profile"| MemoryBeneficiaryRequestRepository
     DynamoRepository -->|"AWS SDK calls"| DynamoClient
     DynamoUserRepository -->|"AWS SDK calls"| DynamoClient
     DynamoVolunteerRepository -->|"AWS SDK calls"| DynamoClient
+    DynamoBeneficiaryRequestRepository -->|"AWS SDK calls"| DynamoClient
     DynamoClient -->|"region ap-south-1"| DonationsTable
     DynamoClient -->|"region ap-south-1"| UsersTable
     DynamoClient -->|"region ap-south-1"| VolunteerTable
+    DynamoClient -->|"region ap-south-1"| BeneficiaryRequestsTable
     MemoryRepository -->|"reads and writes"| DonationMap
     MemoryUserRepository -->|"reads and writes"| UserMap
     MemoryVolunteerRepository -->|"reads and writes"| VolunteerMap
+    MemoryBeneficiaryRequestRepository -->|"reads and writes"| BeneficiaryRequestMap
 ```
 
 ### Technology Stack Summary
@@ -89,7 +107,7 @@ flowchart TD
 | Backend framework | Spring Boot | 4.2.1 | Application startup and web API |
 | Backend web | Spring MVC | Spring Boot managed | REST controllers |
 | Backend validation | Jakarta Bean Validation | Spring Boot managed | Request validation |
-| Backend security | Spring Security OAuth2 Resource Server | Spring Boot managed | Stateless JWT authentication; `ADMIN`-only admin paths |
+| Backend security | Spring Security OAuth2 Resource Server | Spring Boot managed | Stateless JWT authentication; ADMIN, VOLUNTEER, and BENEFICIARY route authorization |
 | Password hashing | BCrypt | Spring Security managed | Password hashing at strength 12 |
 | Token signing | HMAC-SHA256 | Spring Security Nimbus | Signed access tokens; key supplied through `JWT_SECRET` |
 | AWS client libraries | AWS SDK for Java 2.x | 2.31.54 | DynamoDB client configured with `DefaultCredentialsProvider` |
@@ -97,7 +115,7 @@ flowchart TD
 
 ### Data Storage & External Services
 
-The default Spring profile writes donations, users, and volunteer profiles to separate DynamoDB tables through the AWS SDK v2 client. `WarmConnectDonations` uses `donationId` as its string partition key. `WarmConnectUsers` requires `userId` as a string partition key and an `email-index` GSI. Volunteer management additionally requires `WarmConnectVolunteers` (`volunteerId` string partition key), an `availability-index` GSI, and a `volunteerId-index` GSI on the donations table. Neither tables nor indexes are created or modified by the application. The `local` profile selects in-memory `ConcurrentHashMap` repositories whose data is lost when the process restarts. Repository tests use mocked clients; AWS resources and IAM permissions were not independently queried or verified.
+The default Spring profile writes donations, users, volunteer profiles, and beneficiary requests to separate DynamoDB tables through the AWS SDK v2 client. `WarmConnectDonations` uses `donationId` as its string partition key. `WarmConnectUsers` requires `userId` as a string partition key and an `email-index` GSI. Volunteer management requires `WarmConnectVolunteers`, an availability GSI, and a donation volunteer GSI. Beneficiary requests require `WarmConnectBeneficiaryRequests` with `requestId` as its string partition key plus beneficiary and status GSIs. Neither tables nor indexes are created or modified by the application. The `local` profile selects in-memory repositories whose data is lost when the process restarts. Repository tests use mocked clients; AWS resources and IAM permissions were not independently queried or verified.
 
 ### Key Architectural Decisions
 
@@ -109,6 +127,7 @@ The default Spring profile writes donations, users, and volunteer profiles to se
 - DynamoDB assignment and capacity changes use `TransactWriteItems` conditional updates so the donation transition and profile counter change are atomic. The local repository serializes assignment operations within the process.
 - Initial admin bootstrap is opt-in through environment configuration, BCrypt-hashes its configured password, and is idempotent for an existing enabled admin identity. It does not expose a public role-escalation API.
 - Donation routes intentionally retain their Phase 2 access behavior until donor ownership is represented in the donation data model.
+- Beneficiary request creation uses the JWT subject as beneficiary identity. Admin review is conditional on `PENDING`; donation matching reserves one entire available donation for only one request through a cross-table DynamoDB transaction. A request is marked fulfilled only after its matched donation is `DISTRIBUTED`.
 - The frontend remains the unmodified React/Vite starter; no routing, API service, role UI, or authentication integration is present.
 
 ## Component Relationships
@@ -121,10 +140,13 @@ flowchart LR
         cController["DonationController"]
         cVolunteerController["VolunteerController"]
         cAdminVolunteerController["AdminVolunteerController"]
+        cBeneficiaryController["BeneficiaryRequestController"]
+        cAdminRequestController["AdminBeneficiaryRequestController"]
     end
     subgraph cBusiness["Business Logic"]
         cService["DonationService"]
         cVolunteerService["VolunteerManagementService"]
+        cRequestService["BeneficiaryRequestService"]
     end
     subgraph cDataAccess["Data Access"]
         cRepository["DonationRepository"]
@@ -138,6 +160,11 @@ flowchart LR
         cVolunteerMemory["InMemoryVolunteerRepository"]
         cVolunteerMap[("Concurrent Hash Map")]
         cVolunteerTable[("WarmConnectVolunteers")]
+        cRequestRepository["BeneficiaryRequestRepository"]
+        cDynamoRequestRepo["DynamoDBBeneficiaryRequestRepository"]
+        cMemoryRequestRepo["InMemoryBeneficiaryRequestRepository"]
+        cRequestMap[("Concurrent Hash Map")]
+        cRequestTable[("WarmConnectBeneficiaryRequests")]
     end
 
     cApp -->|"HTTP request"| cController
@@ -145,6 +172,10 @@ flowchart LR
     cController -->|"status transitions"| cVolunteerService
     cVolunteerController -->|"delegates"| cVolunteerService
     cAdminVolunteerController -->|"delegates"| cVolunteerService
+    cBeneficiaryController -->|"delegates"| cRequestService
+    cAdminRequestController -->|"delegates"| cRequestService
+    cRequestService -->|"uses interface"| cRequestRepository
+    cRequestService -->|"reads candidates"| cRepository
     cVolunteerService -->|"calls"| cVolunteerRepository
     cService -->|"calls"| cRepository
     cRepository -->|"default profile"| cDynamoRepo
@@ -155,8 +186,13 @@ flowchart LR
     cVolunteerRepository -->|"local profile"| cVolunteerMemory
     cVolunteerDynamoRepo -->|"calls"| cDynamoClient
     cVolunteerMemory -->|"stores in"| cVolunteerMap
+    cRequestRepository -->|"default profile"| cDynamoRequestRepo
+    cRequestRepository -->|"local profile"| cMemoryRequestRepo
+    cDynamoRequestRepo -->|"calls"| cDynamoClient
+    cMemoryRequestRepo -->|"stores in"| cRequestMap
     cDynamoClient -->|"reads and writes"| cTable
     cDynamoClient -->|"reads and writes"| cVolunteerTable
+    cDynamoClient -->|"reads and writes"| cRequestTable
 ```
 
 ### Component Inventory
@@ -194,6 +230,15 @@ flowchart LR
 | `DynamoDBUserRepository` | Data access | Spring repository | Uses the user table, email GSI, and conditional transactional email reservation |
 | `InMemoryUserRepository` | Data access | Spring repository | Stores users and normalized email lookup in process-local concurrent maps |
 | `SecurityConfig` / `JwtConfiguration` | Security | Spring Security configuration | Validates HS256 bearer tokens and applies URL role rules |
+| `BeneficiaryRequestController` | Presentation | Spring REST controller | Creates and reads only the authenticated beneficiary's requests and supports own-request cancellation |
+| `AdminBeneficiaryRequestController` | Presentation | Spring REST controller | Lists, reviews, matches, and fulfills requests; ADMIN only |
+| `BeneficiaryRequestService` | Business logic | Spring service | Enforces ownership, status transitions, compatible donation matching, and distribution-before-fulfillment |
+| `BeneficiaryRequestCreateRequest` / `BeneficiaryRequestRejection` / `DonationMatchRequest` | API contract | Validated Java records | Request creation, rejection reason, and donation selection inputs |
+| `BeneficiaryRequestResponse` | API contract | Java record | Exposes request status and review, matching, and fulfillment metadata |
+| `BeneficiaryRequest` / `BeneficiaryRequestStatus` / `RequestUrgency` | Domain model | Mutable Java class / enums | Persisted request details, allowed status transitions, and request urgency |
+| `BeneficiaryRequestRepository` | Data access | Interface | Defines conditional review, cancellation, donation matching, and fulfillment operations |
+| `DynamoDBBeneficiaryRequestRepository` | Data access | Spring repository | Uses request table/index queries and atomic DynamoDB donation/request reservation transactions |
+| `InMemoryBeneficiaryRequestRepository` | Data access | Spring repository | Serializes request lifecycle and coordinates with local atomic donation reservation |
 
 ## Current and Planned Scope
 
@@ -209,6 +254,9 @@ flowchart LR
 | User DynamoDB persistence | Implemented in code; `WarmConnectUsers`, email GSI, and IAM access remain deployment prerequisites |
 | Volunteer profile persistence | Implemented in code; volunteer table, availability GSI, donation volunteer GSI, and IAM access remain deployment prerequisites |
 | First administrator provisioning | Implemented as an opt-in environment-configured bootstrap; no default password is supplied |
-| Beneficiary request submission | Planned; no request model or endpoint exists |
-| Admin approval before distribution | Planned; no approval or distribution workflow exists |
+| Beneficiary request submission and own-request access | Implemented; beneficiary role required and identity comes from the JWT subject |
+| Admin approval and rejection | Implemented; only pending requests can be reviewed and reviewer/timestamp are recorded |
+| Donation matching | Implemented; one whole AVAILABLE donation can be reserved for one compatible approved request |
+| Request fulfillment | Implemented; admin fulfillment is rejected unless the matched donation is DISTRIBUTED |
+| Beneficiary request persistence | Implemented in code; table, GSIs, and IAM access remain deployment prerequisites |
 | DynamoDB persistence | Implemented as the default repository; live AWS access is not exercised by automated tests |

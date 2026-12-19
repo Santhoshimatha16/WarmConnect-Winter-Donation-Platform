@@ -1,6 +1,6 @@
 # REST API Contracts
 
-This document distinguishes implemented APIs from the planned beneficiary request and approval workflow. Volunteer-management routes are implemented and protected by the existing JWT/RBAC configuration.
+This document records implemented donation, authentication, volunteer, and beneficiary-request APIs. Request identity is taken from the validated JWT subject; review, matching, and fulfillment operations are ADMIN-only.
 
 ## Service Catalog
 
@@ -33,12 +33,22 @@ There is one backend application. No gateway, independently deployed business se
 | Backend `AdminVolunteerController` | GET | `/api/admin/volunteers/eligible?pickupLocation=...` | Bearer JWT; `pickupLocation` query parameter | `200 OK`, JSON eligible volunteer profiles; ADMIN only |
 | Backend `AdminVolunteerController` | PUT | `/api/admin/volunteers/{volunteerId}/profile` | Bearer JWT; JSON body `VolunteerProfileRequest` | `200 OK`, JSON `VolunteerProfileResponse`; `404 Not Found` if profile is absent; `409 Conflict` if capacity is below active assignments; ADMIN only |
 | Backend `AdminVolunteerController` | POST | `/api/admin/donations/{donationId}/assignment` | Bearer JWT; JSON body `VolunteerAssignmentRequest` | `200 OK`, JSON `VolunteerDonationResponse`; `404 Not Found` if donation/profile is absent; `409 Conflict` for unavailable, full, ineligible or conflicting assignment; ADMIN only |
+| Backend `BeneficiaryRequestController` | POST | `/api/beneficiary/requests` | BENEFICIARY JWT; JSON body `BeneficiaryRequestCreateRequest` | `201 Created`, JSON `BeneficiaryRequestResponse`; `400 Bad Request` on invalid fields |
+| Backend `BeneficiaryRequestController` | GET | `/api/beneficiary/requests` | BENEFICIARY JWT | `200 OK`, only the authenticated beneficiary's requests |
+| Backend `BeneficiaryRequestController` | GET | `/api/beneficiary/requests/{requestId}` | BENEFICIARY JWT | `200 OK`; `404 Not Found` for missing or another beneficiary's request |
+| Backend `BeneficiaryRequestController` | PATCH | `/api/beneficiary/requests/{requestId}/cancel` | BENEFICIARY JWT | `200 OK`; `404 Not Found` if not owned or absent; `409 Conflict` if the request is no longer cancellable |
+| Backend `AdminBeneficiaryRequestController` | GET | `/api/admin/beneficiary-requests?status={status}` | ADMIN JWT; optional `BeneficiaryRequestStatus` query parameter | `200 OK`, all requests or requests with the requested status |
+| Backend `AdminBeneficiaryRequestController` | POST | `/api/admin/beneficiary-requests/{requestId}/approve` | ADMIN JWT | `200 OK`; `404 Not Found` if absent; `409 Conflict` unless currently `PENDING` |
+| Backend `AdminBeneficiaryRequestController` | POST | `/api/admin/beneficiary-requests/{requestId}/reject` | ADMIN JWT; JSON body `BeneficiaryRequestRejection` with required reason | `200 OK`; `400 Bad Request` for invalid reason; `404 Not Found` if absent; `409 Conflict` unless currently `PENDING` |
+| Backend `AdminBeneficiaryRequestController` | GET | `/api/admin/beneficiary-requests/{requestId}/matches` | ADMIN JWT | `200 OK`, currently available compatible donation candidates; `409 Conflict` unless the request is approved and unmatched |
+| Backend `AdminBeneficiaryRequestController` | PUT | `/api/admin/beneficiary-requests/{requestId}/match` | ADMIN JWT; JSON body `DonationMatchRequest` with `donationId` | `200 OK`; `404 Not Found` if request/donation is absent; `409 Conflict` if either record changed or is incompatible |
+| Backend `AdminBeneficiaryRequestController` | POST | `/api/admin/beneficiary-requests/{requestId}/fulfill` | ADMIN JWT | `200 OK`; `404 Not Found` if request is absent; `409 Conflict` until the matched donation is `DISTRIBUTED` |
 
 The list endpoints are unpaginated at the HTTP contract and their order is not defined. In the default profile, list/query repository operations read DynamoDB pages; with the `local` profile they read in-memory repositories. Detail updates preserve `donationId`, `createdAt`, `volunteerId`, and `status`. Volunteer responses omit donor names and user credential data. There is no API version prefix or project-wide error response contract. Authentication endpoints use concise auth-specific validation and duplicate-email errors. Automated tests use mocked DynamoDB clients or local repositories and do not read or write the live tables.
 
 ### Authentication and Authorization
 
-`/api/auth/register` and `/api/auth/login` are public. `/api/auth/me` requires a valid JWT. Every `/api/admin/**` path requires `ROLE_ADMIN`; every `/api/volunteers/**` path requires `ROLE_VOLUNTEER`. The donation status PATCH endpoint requires ADMIN so status changes cannot bypass assignment capacity accounting. Other existing donation endpoints retain their previous access behavior and do not enforce donor ownership because the current `Donation` model has no authenticated donor reference; donor ownership authorization remains a follow-up.
+`/api/auth/register` and `/api/auth/login` are public. `/api/auth/me` requires a valid JWT. Every `/api/admin/**` path requires `ROLE_ADMIN`; every `/api/volunteers/**` path requires `ROLE_VOLUNTEER`; every `/api/beneficiary/**` path requires `ROLE_BENEFICIARY`. Beneficiary request ownership uses the validated JWT subject and is enforced by the service/repository; the client cannot select a beneficiary ID. The donation status PATCH endpoint requires ADMIN so status changes cannot bypass assignment capacity accounting. Other existing donation endpoints retain their previous access behavior and do not enforce donor ownership because the current `Donation` model has no authenticated donor reference; donor ownership authorization remains a follow-up.
 
 ### Donation Status Lifecycle
 
@@ -60,18 +70,11 @@ Volunteer profiles are keyed by the authenticated volunteer user ID; clients can
 
 Volunteer profile responses include profile and capacity fields only. Volunteer donation responses exclude donor name and `volunteerId`; the dashboard query filters by the validated JWT subject and returns only `ASSIGNED` or `PICKED_UP` donations for that user. A request for another volunteer's pickup operation returns `404` to avoid disclosing assignment ownership.
 
-## Proposed API Contracts - Not Implemented
+## Beneficiary Request Lifecycle and Matching
 
-These are narrow proposals to express the requested workflow; confirm naming, rejection behavior, identity provider, and authorization policy before implementation.
+Request statuses are `PENDING`, `APPROVED`, `REJECTED`, `FULFILLED`, and `CANCELLED`. Allowed transitions are `PENDING -> APPROVED|REJECTED|CANCELLED` and `APPROVED -> FULFILLED|CANCELLED`. Beneficiaries may cancel only their own unmatched pending or approved request. Review actions conditionally update only pending requests and record the authenticated admin subject and review timestamp.
 
-| Actor | Proposed method and path | Request / response intent |
-|---|---|---|
-| Beneficiary | `POST /api/beneficiary-requests` | Submit a request; return `201 Created` with state `PENDING_REVIEW` |
-| Beneficiary | `GET /api/beneficiary-requests/mine` | List only the authenticated beneficiary's requests |
-| Admin | `GET /api/admin/beneficiary-requests?status=PENDING_REVIEW` | Review requests awaiting a decision |
-| Admin | `PATCH /api/admin/beneficiary-requests/{requestId}/decision` | Approve or reject; persist reviewer and decision time |
-
-The backend must reject distribution of a request unless its state is approved. The decision states above are proposed; a distribution lifecycle and volunteer assignment contract remain to be specified.
+Matching uses an exclusive whole-donation reservation: a donation must be `AVAILABLE`, have the same item type, and have quantity greater than or equal to the request quantity. A donation can be reserved by only one request; excess quantity is not reallocated. The DynamoDB implementation uses one `TransactWriteItems` request to conditionally reserve the donation and update the approved request atomically. Candidate discovery is a paginated scan; the transaction conditions are authoritative when candidates become stale. Matching does not change donation status or mark the request fulfilled. An ADMIN can mark the request fulfilled only after its matched donation reaches `DISTRIBUTED` through the existing donation lifecycle.
 
 ## Management & Observability Endpoints
 
@@ -88,6 +91,9 @@ No Spring Boot Actuator dependency, health endpoint, custom metrics, or manageme
 - `RegisterRequest` accepts account details and a `DONOR` or `BENEFICIARY` role; the password must meet the configured strength rules.
 - `LoginRequest` contains email and password. `AuthResponse` contains a bearer token, expiry in seconds, and non-secret identity fields.
 - `UserIdentityResponse` exposes only user ID, email, and role; password hashes are not returned.
+- `BeneficiaryRequestCreateRequest` validates item type, quantity, delivery location, and urgency; it deliberately has no beneficiary ID field.
+- `BeneficiaryRequestResponse` exposes request lifecycle, reviewer, reservation, and fulfillment metadata but no user credentials.
+- `BeneficiaryRequestRejection` requires a nonblank reason; `DonationMatchRequest` accepts only a donation ID.
 - `Donation` is a mutable model returned directly as the response. No distinct response DTO exists.
 - There are no gateway/composition DTOs, OpenAPI/Swagger specification, protobuf schema, or GraphQL schema.
 - Spring MVC's configured Jackson support serializes request and response objects.
@@ -96,7 +102,7 @@ No Spring Boot Actuator dependency, health endpoint, custom metrics, or manageme
 
 - Current communication is synchronous HTTP from a browser to Spring MVC, followed by direct controller-service-repository method calls.
 - No asynchronous messaging, retry policy, circuit breaker, timeout configuration, service discovery, or API gateway was found.
-- Spring Security OAuth2 Resource Server validates HMAC-signed JWT bearer tokens without server-side HTTP sessions. The `role` claim maps to a `ROLE_...` authority; admin paths require `ROLE_ADMIN`.
+- Spring Security OAuth2 Resource Server validates HMAC-signed JWT bearer tokens without server-side HTTP sessions. The `role` claim maps to a `ROLE_...` authority; admin, volunteer, and beneficiary paths require their corresponding roles.
 - Donation endpoints remain publicly callable and are not ownership-protected. Do not rely on the current API for private donor or pickup-location data until ownership-aware authorization is integrated.
 - No TLS termination or CORS policy is configured in the inspected application files. Deployment-level TLS was not assessed.
 - Authentication request validation returns a generic `400` response; duplicate email returns `409`. Invalid login returns the same generic `401` reason for unknown email, wrong password, and disabled users. Authorization failures return `401` or `403`.

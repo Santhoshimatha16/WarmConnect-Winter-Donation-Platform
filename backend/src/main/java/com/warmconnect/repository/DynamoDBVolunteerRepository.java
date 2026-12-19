@@ -255,6 +255,10 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
         }
         String condition = "attribute_exists(#donationId) "
                 + "AND #status = :expectedStatus AND #volunteerId = :volunteerId";
+        if (targetStatus == DonationStatus.CANCELLED) {
+            names.put("#beneficiaryRequestId", "beneficiaryRequestId");
+            condition += " AND attribute_not_exists(#beneficiaryRequestId)";
+        }
         Update donationUpdate = Update.builder()
                 .tableName(donationsTableName)
                 .key(Map.of("donationId", stringValue(donationId)))

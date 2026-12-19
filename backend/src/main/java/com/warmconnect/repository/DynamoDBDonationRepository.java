@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.StringJoiner;
+import java.util.Locale;
 
 @Repository
 @Profile("!local")
@@ -55,6 +56,10 @@ public class DynamoDBDonationRepository implements DonationRepository {
 
         if (donation.getVolunteerId() != null) {
             item.put("volunteerId", stringValue(donation.getVolunteerId()));
+        }
+
+        if (donation.getMatchedRequestId() != null) {
+            item.put("beneficiaryRequestId", stringValue(donation.getMatchedRequestId()));
         }
 
         if (donation.getCreatedAt() != null) {
@@ -130,6 +135,7 @@ public class DynamoDBDonationRepository implements DonationRepository {
         attributeNames.put("#itemType", "itemType");
         attributeNames.put("#quantity", "quantity");
         attributeNames.put("#pickupLocation", "pickupLocation");
+        attributeNames.put("#beneficiaryRequestId", "beneficiaryRequestId");
 
         Map<String, AttributeValue> attributeValues = new HashMap<>();
         attributeValues.put(":donorName", stringValue(donorName));
@@ -143,7 +149,8 @@ public class DynamoDBDonationRepository implements DonationRepository {
                 .updateExpression("SET #donorName = :donorName, "
                         + "#itemType = :itemType, #quantity = :quantity, "
                         + "#pickupLocation = :pickupLocation")
-                .conditionExpression("attribute_exists(#donationId)")
+                .conditionExpression("attribute_exists(#donationId) "
+                        + "AND attribute_not_exists(#beneficiaryRequestId)")
                 .expressionAttributeNames(attributeNames)
                 .expressionAttributeValues(attributeValues)
                 .returnValues(ReturnValue.ALL_NEW)
@@ -185,6 +192,11 @@ public class DynamoDBDonationRepository implements DonationRepository {
         }
 
         String expression = updateExpression.toString();
+        String condition = "attribute_exists(#donationId) AND #status = :expectedStatus";
+        if (status == DonationStatus.CANCELLED) {
+            attributeNames.put("#beneficiaryRequestId", "beneficiaryRequestId");
+            condition += " AND attribute_not_exists(#beneficiaryRequestId)";
+        }
         if (clearVolunteerId) {
             attributeNames.put("#volunteerId", "volunteerId");
             expression += " REMOVE #volunteerId";
@@ -194,8 +206,7 @@ public class DynamoDBDonationRepository implements DonationRepository {
                 .tableName(tableName)
                 .key(Map.of("donationId", stringValue(donationId)))
                 .updateExpression(expression)
-                .conditionExpression(
-                        "attribute_exists(#donationId) AND #status = :expectedStatus")
+                .conditionExpression(condition)
                 .expressionAttributeNames(attributeNames)
                 .expressionAttributeValues(attributeValues)
                 .returnValues(ReturnValue.ALL_NEW)
@@ -204,6 +215,73 @@ public class DynamoDBDonationRepository implements DonationRepository {
         try {
             UpdateItemResponse response = dynamoDbClient.updateItem(request);
             return Optional.of(toDonation(response.attributes()));
+        } catch (ConditionalCheckFailedException exception) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public List<Donation> findAvailableForRequest(
+            String itemType,
+            int minimumQuantity) {
+        List<Donation> candidates = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            ScanRequest.Builder builder = ScanRequest.builder()
+                    .tableName(tableName)
+                    .filterExpression("#status = :available "
+                            + "AND #itemType = :itemType "
+                            + "AND #quantity >= :quantity "
+                            + "AND attribute_not_exists(#beneficiaryRequestId)")
+                    .expressionAttributeNames(Map.of(
+                            "#status", "status",
+                            "#itemType", "itemType",
+                            "#quantity", "quantity",
+                            "#beneficiaryRequestId", "beneficiaryRequestId"))
+                    .expressionAttributeValues(Map.of(
+                            ":available", stringValue(DonationStatus.AVAILABLE.name()),
+                            ":itemType", stringValue(itemType.toUpperCase(Locale.ROOT)),
+                            ":quantity", numberValue(minimumQuantity)));
+            if (startKey != null && !startKey.isEmpty()) {
+                builder.exclusiveStartKey(startKey);
+            }
+            var response = dynamoDbClient.scan(builder.build());
+            response.items().stream().map(this::toDonation).forEach(candidates::add);
+            startKey = response.lastEvaluatedKey();
+        } while (startKey != null && !startKey.isEmpty());
+        return candidates;
+    }
+
+    @Override
+    public Optional<Donation> reserveForRequest(
+            String donationId,
+            String requestId,
+            String itemType,
+            int minimumQuantity) {
+        UpdateItemRequest request = UpdateItemRequest.builder()
+                .tableName(tableName)
+                .key(Map.of("donationId", stringValue(donationId)))
+                .updateExpression("SET #beneficiaryRequestId = :requestId")
+                .conditionExpression("attribute_exists(#donationId) "
+                        + "AND #status = :available "
+                        + "AND #itemType = :itemType "
+                        + "AND #quantity >= :quantity "
+                        + "AND attribute_not_exists(#beneficiaryRequestId)")
+                .expressionAttributeNames(Map.of(
+                        "#donationId", "donationId",
+                        "#status", "status",
+                        "#itemType", "itemType",
+                        "#quantity", "quantity",
+                        "#beneficiaryRequestId", "beneficiaryRequestId"))
+                .expressionAttributeValues(Map.of(
+                        ":available", stringValue(DonationStatus.AVAILABLE.name()),
+                        ":itemType", stringValue(itemType.toUpperCase(Locale.ROOT)),
+                        ":quantity", numberValue(minimumQuantity),
+                        ":requestId", stringValue(requestId)))
+                .returnValues(ReturnValue.ALL_NEW)
+                .build();
+        try {
+            return Optional.of(toDonation(dynamoDbClient.updateItem(request).attributes()));
         } catch (ConditionalCheckFailedException exception) {
             return Optional.empty();
         }
@@ -227,6 +305,7 @@ public class DynamoDBDonationRepository implements DonationRepository {
         donation.setQuantity(Integer.parseInt(item.get("quantity").n()));
         donation.setPickupLocation(readString(item, "pickupLocation"));
         donation.setVolunteerId(readString(item, "volunteerId"));
+        donation.setMatchedRequestId(readString(item, "beneficiaryRequestId"));
         donation.setStatus(readString(item, "status"));
 
         String createdAt = readString(item, "createdAt");

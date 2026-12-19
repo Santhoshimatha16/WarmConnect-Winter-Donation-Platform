@@ -4,6 +4,9 @@ import com.warmconnect.TestJwtKey;
 import com.warmconnect.model.User;
 import com.warmconnect.model.UserRole;
 import com.warmconnect.model.Donation;
+import com.warmconnect.model.BeneficiaryRequestStatus;
+import com.warmconnect.model.DonationStatus;
+import com.warmconnect.repository.BeneficiaryRequestRepository;
 import com.warmconnect.repository.DonationRepository;
 import com.warmconnect.repository.UserRepository;
 import org.junit.jupiter.api.Test;
@@ -55,6 +58,8 @@ class AuthSecurityIntegrationTest {
     private UserRepository userRepository;
     @Autowired
     private DonationRepository donationRepository;
+    @Autowired
+    private BeneficiaryRequestRepository beneficiaryRequestRepository;
     @Autowired
     private PasswordEncoder passwordEncoder;
     @Autowired
@@ -341,6 +346,243 @@ class AuthSecurityIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.donationId").value(donationId))
                 .andExpect(jsonPath("$.status").value("ASSIGNED"));
+    }
+
+    @Test
+    void beneficiaryRequestEndpointsUseJwtIdentityAndEnforceRoles() throws Exception {
+        String requestBody = """
+                {
+                  "beneficiaryId":"untrusted-client-id",
+                  "itemType":"BLANKET",
+                  "quantity":2,
+                  "deliveryLocation":"North",
+                  "urgency":"HIGH"
+                }
+                """;
+        mockMvc.perform(post("/api/beneficiary/requests")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody))
+                .andExpect(status().isUnauthorized());
+
+        User donor = user(UserRole.DONOR);
+        userRepository.save(donor);
+        String donorToken = jwtService.createAccessToken(donor).accessToken();
+        mockMvc.perform(get("/api/beneficiary/requests")
+                        .header("Authorization", "Bearer " + donorToken))
+                .andExpect(status().isForbidden());
+
+        User beneficiary = user(UserRole.BENEFICIARY);
+        userRepository.save(beneficiary);
+        String beneficiaryToken = jwtService.createAccessToken(beneficiary).accessToken();
+        MvcResult created = mockMvc.perform(post("/api/beneficiary/requests")
+                        .header("Authorization", "Bearer " + beneficiaryToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.beneficiaryId").value(beneficiary.getUserId()))
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andReturn();
+
+        String requestId = objectMapper.readTree(
+                        created.getResponse().getContentAsString())
+                .get("requestId").stringValue();
+        mockMvc.perform(get("/api/beneficiary/requests")
+                        .header("Authorization", "Bearer " + beneficiaryToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1));
+        mockMvc.perform(get("/api/beneficiary/requests/{id}", requestId)
+                        .header("Authorization", "Bearer " + beneficiaryToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.requestId").value(requestId));
+
+        MvcResult cancellable = mockMvc.perform(post("/api/beneficiary/requests")
+                        .header("Authorization", "Bearer " + beneficiaryToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String cancellableId = objectMapper.readTree(
+                        cancellable.getResponse().getContentAsString())
+                .get("requestId").stringValue();
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .patch("/api/beneficiary/requests/{id}/cancel", cancellableId)
+                        .header("Authorization", "Bearer " + beneficiaryToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"));
+
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/approve", requestId)
+                        .header("Authorization", "Bearer " + beneficiaryToken))
+                .andExpect(status().isForbidden());
+
+        User otherBeneficiary = user(UserRole.BENEFICIARY);
+        userRepository.save(otherBeneficiary);
+        String otherToken = jwtService.createAccessToken(otherBeneficiary).accessToken();
+        mockMvc.perform(get("/api/beneficiary/requests/{id}", requestId)
+                        .header("Authorization", "Bearer " + otherToken))
+                .andExpect(status().isNotFound());
+
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/approve", requestId)
+                        .header("Authorization", "Bearer " + donorToken))
+                .andExpect(status().isForbidden());
+
+        User admin = user(UserRole.ADMIN);
+        userRepository.save(admin);
+        String adminToken = jwtService.createAccessToken(admin).accessToken();
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/approve", requestId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("APPROVED"))
+                .andExpect(jsonPath("$.reviewedBy").value(admin.getUserId()));
+        mockMvc.perform(get("/api/admin/beneficiary-requests?status=APPROVED")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
+
+        assertEquals(
+                BeneficiaryRequestStatus.APPROVED,
+                beneficiaryRequestRepository.findById(requestId).orElseThrow().getStatus());
+    }
+
+    @Test
+    void invalidBeneficiaryRequestIsRejectedByValidation() throws Exception {
+        User beneficiary = user(UserRole.BENEFICIARY);
+        userRepository.save(beneficiary);
+        String token = jwtService.createAccessToken(beneficiary).accessToken();
+
+        mockMvc.perform(post("/api/beneficiary/requests")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "itemType":"FOOD",
+                                  "quantity":0,
+                                  "deliveryLocation":"",
+                                  "urgency":"HIGH"
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void approvedRequestCanBeMatchedButOnlyFulfilledAfterDonationDistribution()
+            throws Exception {
+        User beneficiary = user(UserRole.BENEFICIARY);
+        User admin = user(UserRole.ADMIN);
+        userRepository.save(beneficiary);
+        userRepository.save(admin);
+        String beneficiaryToken = jwtService.createAccessToken(beneficiary).accessToken();
+        String adminToken = jwtService.createAccessToken(admin).accessToken();
+        String donationId = "request-match-" + UUID.randomUUID();
+        Donation matchingDonation = availableDonation(donationId);
+        matchingDonation.setQuantity(2);
+        donationRepository.save(matchingDonation);
+
+        MvcResult created = mockMvc.perform(post("/api/beneficiary/requests")
+                        .header("Authorization", "Bearer " + beneficiaryToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "itemType":"BLANKET",
+                                  "quantity":2,
+                                  "deliveryLocation":"North",
+                                  "urgency":"HIGH"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String requestId = objectMapper.readTree(
+                        created.getResponse().getContentAsString())
+                .get("requestId").stringValue();
+
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/approve", requestId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("APPROVED"));
+        mockMvc.perform(get("/api/admin/beneficiary-requests/{id}/matches", requestId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].donationId").value(donationId));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .put("/api/admin/beneficiary-requests/{id}/match", requestId)
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "donationId", donationId))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matchedDonationId").value(donationId));
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/fulfill", requestId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isConflict());
+
+        donationRepository.updateStatus(
+                donationId,
+                DonationStatus.AVAILABLE,
+                DonationStatus.ASSIGNED,
+                "volunteer-for-request",
+                false).orElseThrow();
+        donationRepository.updateStatus(
+                donationId,
+                DonationStatus.ASSIGNED,
+                DonationStatus.PICKED_UP,
+                null,
+                false).orElseThrow();
+        donationRepository.updateStatus(
+                donationId,
+                DonationStatus.PICKED_UP,
+                DonationStatus.DISTRIBUTED,
+                null,
+                false).orElseThrow();
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/fulfill", requestId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("FULFILLED"))
+                .andExpect(jsonPath("$.fulfilledBy").value(admin.getUserId()));
+    }
+
+    @Test
+    void adminRejectionRequiresAReasonAndCannotBeRepeated() throws Exception {
+        User beneficiary = user(UserRole.BENEFICIARY);
+        User admin = user(UserRole.ADMIN);
+        userRepository.save(beneficiary);
+        userRepository.save(admin);
+        String beneficiaryToken = jwtService.createAccessToken(beneficiary).accessToken();
+        String adminToken = jwtService.createAccessToken(admin).accessToken();
+        MvcResult created = mockMvc.perform(post("/api/beneficiary/requests")
+                        .header("Authorization", "Bearer " + beneficiaryToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "itemType":"JACKET",
+                                  "quantity":1,
+                                  "deliveryLocation":"South",
+                                  "urgency":"MEDIUM"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String requestId = objectMapper.readTree(
+                        created.getResponse().getContentAsString())
+                .get("requestId").stringValue();
+
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/reject", requestId)
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"reason":" "}
+                                """))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/reject", requestId)
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"reason":"Request does not meet the current criteria"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REJECTED"))
+                .andExpect(jsonPath("$.rejectionReason")
+                        .value("Request does not meet the current criteria"));
+        mockMvc.perform(post("/api/admin/beneficiary-requests/{id}/approve", requestId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isConflict());
     }
 
     private Donation donation(String id, String volunteerId) {

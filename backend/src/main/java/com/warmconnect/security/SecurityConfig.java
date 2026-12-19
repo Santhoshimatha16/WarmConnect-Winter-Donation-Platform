@@ -38,6 +38,8 @@ public class SecurityConfig {
                         .requestMatchers("/api/auth/register", "/api/auth/login").permitAll()
                         .requestMatchers("/api/auth/me").authenticated()
                         .requestMatchers("/api/admin/**").hasRole(UserRole.ADMIN.name())
+                        .requestMatchers("/api/beneficiary/**")
+                        .hasRole(UserRole.BENEFICIARY.name())
                         .requestMatchers("/api/volunteers/**")
                         .hasRole(UserRole.VOLUNTEER.name())
                         .requestMatchers(HttpMethod.PATCH, "/api/donations/*/status")

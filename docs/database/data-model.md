@@ -1,6 +1,6 @@
-# Data Model and DynamoDB Proposal
+# Data Model and DynamoDB Design
 
-The application has donation, user, and volunteer-profile models with separate DynamoDB repositories selected by default. The `local` Spring profile uses in-memory repositories instead. The user and volunteer tables, their indexes, the additional donation index, and related IAM access are deployment prerequisites and were not checked or created.
+The application has donation, user, volunteer-profile, and beneficiary-request models with separate DynamoDB repositories selected by default. The `local` Spring profile uses in-memory repositories instead. DynamoDB resources and IAM permissions described here are implementation prerequisites only; this project does not create or alter them.
 
 ## Database Configuration
 
@@ -9,6 +9,7 @@ The application has donation, user, and volunteer-profile models with separate D
 | Backend default profile | DynamoDB | Default | AWS SDK for Java 2.x DynamoDB client, version 2.31.54 | `aws.region` and `aws.dynamodb.table-name` configure the owner-reported table `WarmConnectDonations` in `ap-south-1` | None found |
 | Backend default profile | DynamoDB | Default | AWS SDK for Java 2.x DynamoDB client | `aws.dynamodb.users-table-name` configures `WarmConnectUsers`; `aws.dynamodb.users-email-index-name` configures `email-index` | None found |
 | Backend default profile | DynamoDB | Default | AWS SDK for Java 2.x DynamoDB client | Volunteer settings configure `WarmConnectVolunteers`, its `availability-index`, and `volunteerId-index` on `WarmConnectDonations` | None found |
+| Backend default profile | DynamoDB | Default | AWS SDK for Java 2.x DynamoDB client | Beneficiary request settings configure `WarmConnectBeneficiaryRequests`, `beneficiaryId-index`, and `status-index` | None found |
 | Backend `local` profile | In-memory Java map | `local` | `ConcurrentHashMap`; no database driver | Process memory | None |
 
 `DynamoDBConfig` builds a `DynamoDbClient` with the configured region and AWS SDK `DefaultCredentialsProvider`. Credentials are supplied outside source control by the SDK provider chain. No schema migration or seed data was found.
@@ -17,13 +18,13 @@ The application has donation, user, and volunteer-profile models with separate D
 
 | Service | Tables / entities owned | ORM framework | Caching | Notes |
 |---|---|---|---|---|
-| Backend | `Donation`, `User`, and `VolunteerProfile` models; configured DynamoDB tables by default | None | None | DynamoDB repositories are default; in-memory repositories are local-profile only |
+| Backend | `Donation`, `User`, `VolunteerProfile`, and `BeneficiaryRequest` models; configured DynamoDB tables by default | None | None | DynamoDB repositories are default; in-memory repositories are local-profile only |
 | Frontend | None | None | None | No persistence or API client found |
-| Future beneficiary workflow | `BeneficiaryRequest` (proposed) | Not implemented | Not implemented | Proposed data shape below; no table/index is being created |
+| Beneficiary request workflow | `BeneficiaryRequest` | None | None | DynamoDB by default; local in-memory implementation under `local` |
 
 ## Entity Model
 
-The `Donation`, `User`, and `VolunteerProfile` fields below are present in source. `BeneficiaryRequest` is a proposed model, not a source-code entity. Relationships in this diagram are logical references; DynamoDB does not enforce foreign keys.
+The `Donation`, `User`, `VolunteerProfile`, and `BeneficiaryRequest` fields below are present in source. Relationships in this diagram are logical references; DynamoDB does not enforce foreign keys.
 
 <!-- mermaid-checked: every attribute is `<type> <name> [<key>] ["<description>"]` with at most one of PK/FK/UK, no \n in descriptions, no {} in descriptions, every relationship label is double-quoted -->
 ```mermaid
@@ -37,6 +38,7 @@ erDiagram
         string volunteerId FK "assigned volunteer user ID"
         string status
         string createdAt
+        string beneficiaryRequestId FK "exclusive whole-donation reservation"
     }
     User {
         string userId PK
@@ -57,20 +59,28 @@ erDiagram
     }
     BeneficiaryRequest {
         string requestId PK
-        string beneficiaryId
+        string beneficiaryId FK
         string itemType
         int quantity
         string deliveryLocation
+        string urgency
         string status
         string createdAt
-        string reviewedBy
+        string updatedAt
+        string reviewedBy FK
         string reviewedAt
+        string rejectionReason
+        string matchedDonationId FK
+        string fulfilledBy FK
+        string fulfilledAt
     }
     User ||--o| VolunteerProfile : "has volunteer profile"
     User ||--o{ Donation : "assigned to"
+    User ||--o{ BeneficiaryRequest : "submits"
+    BeneficiaryRequest ||--o| Donation : "reserves"
 ```
 
-`Donation` and `User` are plain mutable Java classes; low-level DynamoDB repositories map their fields explicitly. The user password field stores a BCrypt hash and is excluded from JSON serialization. `UserRole` supports `DONOR`, `VOLUNTEER`, `BENEFICIARY`, and `ADMIN`. `BeneficiaryRequest` fields are a planning sketch only; identity, delivery address, item constraints, decision details, and retention need product/security review.
+`Donation`, `User`, and `BeneficiaryRequest` are plain mutable Java classes; low-level DynamoDB repositories map their fields explicitly. The user password field stores a BCrypt hash and is excluded from JSON serialization. `UserRole` supports `DONOR`, `VOLUNTEER`, `BENEFICIARY`, and `ADMIN`. Request identity is the authenticated beneficiary user ID; DynamoDB references are logical and are not enforced as foreign keys.
 
 `VolunteerProfile` is keyed by the corresponding VOLUNTEER user's ID. It stores availability, normalized service areas, maximum active assignments, and the current active count. The repository also writes an ISO timestamp to each stored profile item; it is not currently exposed as a model field. A profile is a separate DynamoDB item and has no enforced database foreign key to `WarmConnectUsers`.
 
@@ -96,28 +106,21 @@ Assignments and capacity release use `TransactWriteItems` against the existing d
 
 Required deployment permissions include `GetItem`, `PutItem`, `UpdateItem`, `Scan`, and `Query` for the volunteer table/index, `Query` for the donations volunteer GSI, and `TransactWriteItems` for both table ARNs. Existing donation operations also require their currently configured access. The IAM policy should scope index queries to the relevant table/index ARNs and should not grant table-management actions unless separately required by deployment tooling. Validate the final policy in the target account; no IAM changes were made here.
 
-## Proposed DynamoDB Item Model and Access Patterns
+## Beneficiary Request Table and Access Patterns
 
-The owner-reported table currently has only the `donationId` string partition key. The ER diagram marks this owner-reported key; the in-memory Java model itself has no persistence annotations. The following is a logical proposal, not a claim about the deployed schema:
+The implementation uses a separate `WarmConnectBeneficiaryRequests` table; the existing donation table and its `donationId` key remain unchanged. The application does not create the request table or its indexes.
 
-| Record type | Key / attributes to model | Purpose |
+| Resource | Required key schema | Access pattern |
 |---|---|---|
-| `DONATION` | Existing unique donation ID; donor identity reference; item, quantity, pickup location, volunteer assignment, status, timestamps | Store and retrieve a donation |
-| `BENEFICIARY_REQUEST` | Unique request ID; beneficiary identity reference; requested item/quantity and delivery location; review state, reviewer reference, decision and timestamps | Track a beneficiary request through admin review |
+| `WarmConnectBeneficiaryRequests` | Partition key `requestId` (String), no sort key | Strongly consistent lookup and conditional lifecycle updates |
+| `beneficiaryId-index` GSI | Partition key `beneficiaryId` (String), `ALL` projection | List a beneficiary's requests |
+| `status-index` GSI | Partition key `status` (String), `ALL` projection | List requests by status for review |
 
-If request items share the reported table, their unique request ID would need to occupy the physical `donationId` key attribute, with `recordType=BENEFICIARY_REQUEST` distinguishing the item. That key name is misleading and should be revisited before implementation; do not silently change the deployed key.
+Request records contain `requestId`, `beneficiaryId`, item and quantity, delivery location, urgency, status, and timestamps. Review metadata includes reviewer ID, review time, and optional rejection reason. Matching and fulfillment metadata contain the donation ID and fulfillment actor/time.
 
-The separate user table is not provisioned yet. Its `userId` partition key and `email-index` GSI requirements are described above. User records and hashed email reservation records share this new table; they do not use or alter `WarmConnectDonations`.
+The selected matching policy is **exclusive whole-donation reservation**. A donation must be `AVAILABLE`, match the requested item type, and have quantity at least equal to the request. A DynamoDB `TransactWriteItems` operation conditionally updates both the existing donation row (`beneficiaryRequestId`) and approved request (`matchedDonationId`) atomically. The entire donation is reserved for one request; excess quantity is not reallocated. A matched donation continues through the existing volunteer assignment and distribution lifecycle. The request becomes `FULFILLED` only after the matched donation reaches `DISTRIBUTED`.
 
-Required access patterns:
-
-1. Get one donation or request by its unique ID.
-2. List donations for a donor and filter/query their lifecycle status.
-3. List a beneficiary's own requests.
-4. List pending requests for Admin review.
-5. Record an approval/rejection decision and prevent distribution until approved.
-
-The reported `donationId`-only key supports direct lookup by that key but does not support efficient filtered lists for the above access patterns. One possible GSI design for a shared table is a beneficiary index with `beneficiaryId` as its partition key and creation time/request ID as its sort key, plus a review index populated only for pending requests and sorted by creation time/request ID. Donor/status listing may need additional index attributes. These are candidate access patterns, not a final schema; a table scan is not an appropriate substitute for production queries. Any index or table-key change is deferred for explicit design/owner approval and is not created by this Phase 0 work.
+Candidate discovery uses a paginated scan of `WarmConnectDonations` because the existing table has no item-type GSI. The transaction conditions are authoritative when candidate results become stale; the scan is correct but may be inefficient at scale. Required request-table permissions include `GetItem`, `PutItem`, `UpdateItem`, `Query`, `Scan`, and `TransactWriteItems`, with transaction permission also scoped to the donation table. No table, GSI, IAM policy, or live record was created or changed.
 
 ## Key Repository Methods
 
@@ -126,10 +129,11 @@ The reported `donationId`-only key supports direct lookup by that key but does n
 | Backend | `DynamoDBDonationRepository` (`backend/src/main/java/com/warmconnect/repository/DynamoDBDonationRepository.java`) | `save(Donation)`, `findById(String)`, `findAll()`, `updateDetails(...)`, `updateStatus(...)` | Put, get, scan all pages, partially update editable fields, and conditionally transition status |
 | Backend | `DynamoDBUserRepository` (`backend/src/main/java/com/warmconnect/repository/DynamoDBUserRepository.java`) | `save(User)`, `findById(String)`, `findByEmail(String)` | Transactionally store user and unique-email reservation; read by partition key or email GSI |
 | Backend | `DynamoDBVolunteerRepository` (`backend/src/main/java/com/warmconnect/repository/DynamoDBVolunteerRepository.java`) | `createProfile(...)`, `findProfile(...)`, `updateProfile(...)`, `findEligibleProfiles(...)`, `assignDonation(...)`, `transitionDonation(...)`, `findAssignedDonations(...)` | Manage volunteer profiles; query availability/assignment indexes; atomically assign donations and account for capacity |
+| Backend | `DynamoDBBeneficiaryRequestRepository` (`backend/src/main/java/com/warmconnect/repository/DynamoDBBeneficiaryRequestRepository.java`) | `findByBeneficiaryId(...)`, `findAll(...)`, `approve(...)`, `reject(...)`, `cancel(...)`, `matchDonation(...)`, `fulfill(...)` | Query beneficiary/status indexes; conditionally review/cancel/fulfill; atomically reserve a donation |
 
-The donation repository has no secondary-index query methods or batching. `findAll()` uses a DynamoDB Scan and follows `lastEvaluatedKey`; the public API currently returns the full list in one response. Detail updates use an existence condition and only set the four editable fields. Status updates condition on the expected existing status, preventing stale concurrent transitions. The user repository queries `email-index`, then performs a strongly consistent user-ID read; registration uses DynamoDB `TransactWriteItems` for atomic user and email-reservation creation. The volunteer repository uses transactions for assignment and capacity-release consistency, paginated GSI queries for eligible profiles and volunteer-owned donations, and a paginated strongly consistent donations-table scan to initialize capacity when a profile is created.
+The donation repository has no secondary-index query methods or batching. `findAll()` and available-donation discovery use paginated DynamoDB scans; the public list APIs currently return all results in one response. Detail updates use an existence condition and only set the four editable fields. Status updates condition on the expected existing status, preventing stale concurrent transitions. The user repository queries `email-index`, then performs a strongly consistent user-ID read; registration uses DynamoDB `TransactWriteItems` for atomic user and email-reservation creation. The volunteer repository uses transactions for assignment and capacity-release consistency, paginated GSI queries for eligible profiles and volunteer-owned donations, and a paginated strongly consistent donations-table scan to initialize capacity when a profile is created. The request repository uses paginated GSI queries for beneficiary/status views and a transaction for cross-table donation reservation.
 
-The status values and transition rules are documented in [Phase 2 Donation Management](../phase2-donation-management.md).
+Donation status values and transitions are documented in [Phase 2 Donation Management](../phase2-donation-management.md). Request lifecycle and deployment details are documented in [Phase 5 Beneficiary Requests](../phase5-beneficiary-requests.md).
 
 ## Caching Strategy
 
@@ -148,6 +152,6 @@ The current application has a single backend domain and no cross-service data ac
 | `User` | `fullName`, `email`, `phone` | PII | Password is BCrypt-hashed; transport/database encryption, masking, and field-level controls depend on deployment and were not verified |
 | `User` | `passwordHash` | Authentication secret verifier | BCrypt hash only; never returned by auth APIs; direct table access must be restricted |
 | `VolunteerProfile` | `volunteerId`, `serviceAreas` | User-linked identifier and location data | Volunteer endpoints require VOLUNTEER or ADMIN; AWS encryption and data retention depend on deployment and were not verified |
-| `BeneficiaryRequest` (proposed) | Beneficiary reference and delivery location | Potential PII / location data | Not implemented; controls not designed |
+| `BeneficiaryRequest` | `beneficiaryId`, `deliveryLocation`, `reviewedBy`, `fulfilledBy` | PII reference and location data | Beneficiary role plus JWT-subject ownership; admin review requires ADMIN; AWS encryption and retention were not verified |
 
 No payment-card data or health data was found in the current model. AWS-managed encryption-at-rest and IAM settings cannot be confirmed from repository files. Protect donation and request data with authorization, least-privilege access, and reviewed encryption/retention policies before production use.

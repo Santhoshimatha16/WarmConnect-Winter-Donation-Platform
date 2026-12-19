@@ -1,6 +1,8 @@
 
 package com.warmconnect.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 import java.time.Instant;
 
 public class Donation {
@@ -11,6 +13,8 @@ public class Donation {
     private int quantity;
     private String pickupLocation;
     private String volunteerId;
+    @JsonIgnore
+    private String matchedRequestId;
     private String status;
     private Instant createdAt;
 
@@ -63,6 +67,14 @@ public class Donation {
 
     public void setVolunteerId(String volunteerId) {
         this.volunteerId = volunteerId;
+    }
+
+    public String getMatchedRequestId() {
+        return matchedRequestId;
+    }
+
+    public void setMatchedRequestId(String matchedRequestId) {
+        this.matchedRequestId = matchedRequestId;
     }
 
     public String getStatus() {

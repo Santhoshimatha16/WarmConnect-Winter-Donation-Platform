@@ -208,6 +208,10 @@ public class VolunteerManagementService {
         if (!current.canTransitionTo(target)) {
             throw conflict("Invalid donation status transition");
         }
+        if (target == DonationStatus.CANCELLED
+                && donation.getMatchedRequestId() != null) {
+            throw conflict("A donation matched to a beneficiary request cannot be cancelled");
+        }
         if (target == DonationStatus.ASSIGNED) {
             String volunteerId = request.volunteerId() == null
                     ? null
@@ -236,12 +240,16 @@ public class VolunteerManagementService {
             return resolveStatusConflict(donationId, donation.getVolunteerId());
         }
 
-        return donationRepository.updateStatus(
+        Optional<Donation> updated = donationRepository.updateStatus(
                 donationId,
                 current,
                 target,
                 null,
                 false);
+        if (updated.isPresent() || donationRepository.findById(donationId).isEmpty()) {
+            return updated;
+        }
+        throw conflict("Donation status changed while the update was in progress");
     }
 
     private User createVolunteerUser(VolunteerProvisionRequest request, String email) {

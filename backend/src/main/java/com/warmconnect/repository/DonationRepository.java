@@ -28,4 +28,12 @@ public interface DonationRepository {
             DonationStatus status,
             String volunteerId,
             boolean clearVolunteerId);
+
+    List<Donation> findAvailableForRequest(String itemType, int minimumQuantity);
+
+    Optional<Donation> reserveForRequest(
+            String donationId,
+            String requestId,
+            String itemType,
+            int minimumQuantity);
 }

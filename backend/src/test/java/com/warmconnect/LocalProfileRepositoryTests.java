@@ -1,6 +1,8 @@
 package com.warmconnect;
 
 import com.warmconnect.repository.DonationRepository;
+import com.warmconnect.repository.BeneficiaryRequestRepository;
+import com.warmconnect.repository.InMemoryBeneficiaryRequestRepository;
 import com.warmconnect.repository.InMemoryDonationRepository;
 import com.warmconnect.repository.InMemoryUserRepository;
 import com.warmconnect.repository.UserRepository;
@@ -23,6 +25,8 @@ class LocalProfileRepositoryTests {
     private DonationRepository donationRepository;
     @Autowired
     private UserRepository userRepository;
+    @Autowired
+    private BeneficiaryRequestRepository beneficiaryRequestRepository;
 
     @Test
     void localProfileUsesInMemoryRepository() {
@@ -30,5 +34,8 @@ class LocalProfileRepositoryTests {
                 InMemoryDonationRepository.class,
                 donationRepository);
         Assertions.assertInstanceOf(InMemoryUserRepository.class, userRepository);
+        Assertions.assertInstanceOf(
+                InMemoryBeneficiaryRequestRepository.class,
+                beneficiaryRequestRepository);
     }
 }

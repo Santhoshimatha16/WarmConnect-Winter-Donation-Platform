@@ -7,6 +7,7 @@ import org.springframework.stereotype.Repository;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,15 +42,18 @@ public class InMemoryDonationRepository implements DonationRepository {
             String itemType,
             int quantity,
             String pickupLocation) {
-        return Optional.ofNullable(donations.computeIfPresent(
-                donationId,
-                (id, donation) -> {
-                    donation.setDonorName(donorName);
-                    donation.setItemType(itemType);
-                    donation.setQuantity(quantity);
-                    donation.setPickupLocation(pickupLocation);
-                    return donation;
-                }));
+        AtomicReference<Donation> updated = new AtomicReference<>();
+        donations.computeIfPresent(donationId, (id, donation) -> {
+            if (donation.getMatchedRequestId() == null) {
+                donation.setDonorName(donorName);
+                donation.setItemType(itemType);
+                donation.setQuantity(quantity);
+                donation.setPickupLocation(pickupLocation);
+                updated.set(donation);
+            }
+            return donation;
+        });
+        return Optional.ofNullable(updated.get());
     }
 
     @Override
@@ -65,7 +69,9 @@ public class InMemoryDonationRepository implements DonationRepository {
 
         AtomicReference<Donation> updated = new AtomicReference<>();
         donations.computeIfPresent(donationId, (id, donation) -> {
-            if (expectedStatus.name().equals(donation.getStatus())) {
+            if (expectedStatus.name().equals(donation.getStatus())
+                    && (status != DonationStatus.CANCELLED
+                    || donation.getMatchedRequestId() == null)) {
                 donation.setStatus(status.name());
                 if (volunteerId != null) {
                     donation.setVolunteerId(volunteerId);
@@ -77,5 +83,40 @@ public class InMemoryDonationRepository implements DonationRepository {
             return donation;
         });
         return Optional.ofNullable(updated.get());
+    }
+
+    @Override
+    public List<Donation> findAvailableForRequest(
+            String itemType,
+            int minimumQuantity) {
+        String normalizedType = itemType.toUpperCase(Locale.ROOT);
+        return donations.values().stream()
+                .filter(donation -> DonationStatus.AVAILABLE.name()
+                        .equals(donation.getStatus()))
+                .filter(donation -> normalizedType.equals(donation.getItemType()))
+                .filter(donation -> donation.getQuantity() >= minimumQuantity)
+                .filter(donation -> donation.getMatchedRequestId() == null)
+                .toList();
+    }
+
+    @Override
+    public Optional<Donation> reserveForRequest(
+            String donationId,
+            String requestId,
+            String itemType,
+            int minimumQuantity) {
+        String normalizedType = itemType.toUpperCase(Locale.ROOT);
+        AtomicReference<Donation> reserved = new AtomicReference<>();
+        donations.computeIfPresent(donationId, (id, donation) -> {
+            if (DonationStatus.AVAILABLE.name().equals(donation.getStatus())
+                    && normalizedType.equals(donation.getItemType())
+                    && donation.getQuantity() >= minimumQuantity
+                    && donation.getMatchedRequestId() == null) {
+                donation.setMatchedRequestId(requestId);
+                reserved.set(donation);
+            }
+            return donation;
+        });
+        return Optional.ofNullable(reserved.get());
     }
 }
