@@ -1,6 +1,6 @@
 # WarmConnect Architecture
 
-This document describes the current Phase 1 implementation and separates it from the planned four-role platform. The diagrams reflect source code and build configuration; AWS account resources are not independently queried from this workspace.
+This document describes the current Phase 2 implementation and separates it from the planned four-role platform. The diagrams reflect source code and build configuration; AWS account resources are not independently queried from this workspace.
 
 ## Application Architecture
 
@@ -52,8 +52,8 @@ flowchart TD
 | Backend framework | Spring Boot | 4.2.1 | Application startup and web API |
 | Backend web | Spring MVC | Spring Boot managed | REST controllers |
 | Backend validation | Jakarta Bean Validation | Spring Boot managed | Request validation |
-| AWS client libraries | AWS SDK for Java 2.x | 2.31.54 | DynamoDB and AWS authentication libraries are dependencies; no runtime client is configured |
-| Database | DynamoDB | Owner-reported | Planned persistence target; not connected by current source |
+| AWS client libraries | AWS SDK for Java 2.x | 2.31.54 | DynamoDB client configured with `DefaultCredentialsProvider` |
+| Database | DynamoDB | Owner-reported | Default persistence for donation records in `WarmConnectDonations` |
 
 ### Data Storage & External Services
 
@@ -101,11 +101,13 @@ flowchart LR
 | Component | Layer | Type | Responsibility |
 |---|---|---|---|
 | `App.jsx` | Frontend | React component | Renders the Vite starter page and local counter |
-| `DonationController` | Presentation | Spring REST controller | Exposes donation create and list operations |
-| `DonationRequest` | API contract | Java record | Immutable request body for donation creation |
-| `DonationService` | Business logic | Spring service | Creates donation IDs, sets initial status/time, and delegates persistence |
+| `DonationController` | Presentation | Spring REST controller | Exposes donation create, list, get, update, and status operations |
+| `DonationRequest` | API contract | Java record | Validated body for donation creation and detail updates |
+| `DonationStatusRequest` | API contract | Java record | Validated status transition request, including assignment volunteer ID |
+| `DonationService` | Business logic | Spring service | Creates donations, normalizes detail updates, validates status transitions, and delegates persistence |
 | `Donation` | Domain model | Mutable Java class | Donation data returned by the existing API |
-| `DonationRepository` | Data access | Interface | Defines save, find-by-ID, and list operations |
+| `DonationStatus` | Domain model | Enum | Defines the supported status values and transitions |
+| `DonationRepository` | Data access | Interface | Defines save, read, list, and conditional update operations |
 | `DynamoDBDonationRepository` | Data access | Spring repository | Persists donation attributes in the configured DynamoDB table |
 | `InMemoryDonationRepository` | Data access | Spring repository | Stores donation objects in a process-local concurrent map under the `local` profile |
 
@@ -113,7 +115,7 @@ flowchart LR
 
 | Capability | Status |
 |---|---|
-| Donation creation and listing | Implemented, in-memory only |
+| Donation create, list, get, detail update, and status update | Implemented; DynamoDB by default, in-memory only with `local` profile |
 | Donor, Volunteer, Beneficiary, and Admin roles | Planned; no user or role model exists |
 | Beneficiary request submission | Planned; no request model or endpoint exists |
 | Admin approval before distribution | Planned; no approval or distribution workflow exists |

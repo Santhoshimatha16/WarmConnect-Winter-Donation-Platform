@@ -2,6 +2,7 @@
 package com.warmconnect.controller;
 
 import com.warmconnect.dto.DonationRequest;
+import com.warmconnect.dto.DonationStatusRequest;
 import com.warmconnect.model.Donation;
 import com.warmconnect.service.DonationService;
 
@@ -40,5 +41,30 @@ public class DonationController {
         return ResponseEntity.ok(
                 donationService.getAllDonations()
         );
+    }
+
+    @GetMapping("/{id}")
+    public ResponseEntity<Donation> getDonation(@PathVariable String id) {
+        return donationService.getDonationById(id)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.<Donation>notFound().build());
+    }
+
+    @PutMapping("/{id}")
+    public ResponseEntity<Donation> updateDonation(
+            @PathVariable String id,
+            @Valid @RequestBody DonationRequest request) {
+        return donationService.updateDonation(id, request)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.<Donation>notFound().build());
+    }
+
+    @PatchMapping("/{id}/status")
+    public ResponseEntity<Donation> updateDonationStatus(
+            @PathVariable String id,
+            @Valid @RequestBody DonationStatusRequest request) {
+        return donationService.updateDonationStatus(id, request)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.<Donation>notFound().build());
     }
 }

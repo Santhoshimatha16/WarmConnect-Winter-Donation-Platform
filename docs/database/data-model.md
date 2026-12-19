@@ -49,7 +49,7 @@ erDiagram
     }
 ```
 
-`Donation` is a plain mutable Java class; the low-level DynamoDB repository maps its fields explicitly. The service generates UUID donation IDs, sets status to `AVAILABLE`, and records creation time. No formal entity relationship is implemented. `BeneficiaryRequest` fields are a planning sketch only; identity, delivery address, item constraints, decision details, and retention need product/security review.
+`Donation` is a plain mutable Java class; the low-level DynamoDB repository maps its fields explicitly. The service generates UUID donation IDs, sets status to `AVAILABLE`, and records creation time. `DonationStatus` defines the supported lifecycle and allowed transitions. No formal entity relationship is implemented. `BeneficiaryRequest` fields are a planning sketch only; identity, delivery address, item constraints, decision details, and retention need product/security review.
 
 ## Proposed DynamoDB Item Model and Access Patterns
 
@@ -76,9 +76,11 @@ The reported `donationId`-only key supports direct lookup by that key but does n
 
 | Service | Repository | Notable methods | Purpose |
 |---|---|---|---|
-| Backend | `DynamoDBDonationRepository` (`backend/src/main/java/com/warmconnect/repository/DynamoDBDonationRepository.java`) | `save(Donation)`, `findById(String)`, `findAll()` | Put all donation fields, get by `donationId`, and scan every page of the configured table |
+| Backend | `DynamoDBDonationRepository` (`backend/src/main/java/com/warmconnect/repository/DynamoDBDonationRepository.java`) | `save(Donation)`, `findById(String)`, `findAll()`, `updateDetails(...)`, `updateStatus(...)` | Put, get, scan all pages, partially update editable fields, and conditionally transition status |
 
-There are no custom query methods, batching, or transactional annotations. `findAll()` uses a DynamoDB Scan and follows `lastEvaluatedKey`; the public API currently returns the full list in one response.
+There are no custom query methods, batching, or transactional annotations. `findAll()` uses a DynamoDB Scan and follows `lastEvaluatedKey`; the public API currently returns the full list in one response. Detail updates use an existence condition and only set the four editable fields. Status updates condition on the expected existing status, preventing stale concurrent transitions.
+
+The status values and transition rules are documented in [Phase 2 Donation Management](../phase2-donation-management.md).
 
 ## Caching Strategy
 

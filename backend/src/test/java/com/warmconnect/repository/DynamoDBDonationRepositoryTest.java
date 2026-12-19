@@ -1,17 +1,22 @@
 package com.warmconnect.repository;
 
 import com.warmconnect.model.Donation;
+import com.warmconnect.model.DonationStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 
 import java.time.Instant;
 import java.util.HashMap;
@@ -160,6 +165,162 @@ class DynamoDBDonationRepositoryTest {
         assertEquals(
                 firstPageKey,
                 requestCaptor.getAllValues().get(1).exclusiveStartKey());
+    }
+
+    @Test
+    void updateDetailsOnlyWritesEditableFieldsAndRequiresExistingItem() {
+        Map<String, AttributeValue> updatedItem = item("donation-7");
+        updatedItem.put("donorName", stringValue("Updated donor"));
+        updatedItem.put("itemType", stringValue("JACKET"));
+        updatedItem.put("quantity", numberValue("5"));
+        updatedItem.put("pickupLocation", stringValue("Updated pickup"));
+        updatedItem.put("volunteerId", stringValue("volunteer-3"));
+        updatedItem.put("createdAt", stringValue("2026-12-19T10:00:00Z"));
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(UpdateItemResponse.builder().attributes(updatedItem).build());
+
+        Donation result = repository.updateDetails(
+                "donation-7", "Updated donor", "JACKET", 5, "Updated pickup")
+                .orElseThrow();
+
+        assertEquals("Updated donor", result.getDonorName());
+        assertEquals("JACKET", result.getItemType());
+        assertEquals(5, result.getQuantity());
+        assertEquals("Updated pickup", result.getPickupLocation());
+        assertEquals("AVAILABLE", result.getStatus());
+        assertEquals("volunteer-3", result.getVolunteerId());
+        assertEquals(Instant.parse("2026-12-19T10:00:00Z"), result.getCreatedAt());
+
+        ArgumentCaptor<UpdateItemRequest> requestCaptor =
+                ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(dynamoDbClient).updateItem(requestCaptor.capture());
+        UpdateItemRequest request = requestCaptor.getValue();
+        assertEquals(TABLE_NAME, request.tableName());
+        assertEquals("donation-7", request.key().get("donationId").s());
+        assertEquals(ReturnValue.ALL_NEW, request.returnValues());
+        assertTrue(request.conditionExpression().contains("attribute_exists"));
+        assertTrue(request.updateExpression().contains("#donorName"));
+        assertTrue(request.updateExpression().contains("#itemType"));
+        assertTrue(request.updateExpression().contains("#quantity"));
+        assertTrue(request.updateExpression().contains("#pickupLocation"));
+        assertFalse(request.updateExpression().contains("#status"));
+        assertFalse(request.updateExpression().contains("#volunteerId"));
+        assertFalse(request.updateExpression().contains("#createdAt"));
+    }
+
+    @Test
+    void updateDetailsReturnsEmptyWhenConditionalWriteFindsNoItem() {
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenThrow(ConditionalCheckFailedException.builder().build());
+
+        Optional<Donation> result = repository.updateDetails(
+                "missing", "Donor", "BLANKET", 1, "Pickup");
+
+        assertTrue(result.isEmpty());
+    }
+
+    @Test
+    void updateStatusUsesExpectedStatusAndOnlyChangesStatusAndRequestedAssignment() {
+        Map<String, AttributeValue> updatedItem = item("donation-8");
+        updatedItem.put("status", stringValue("ASSIGNED"));
+        updatedItem.put("volunteerId", stringValue("volunteer-4"));
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(UpdateItemResponse.builder().attributes(updatedItem).build());
+
+        Donation result = repository.updateStatus(
+                "donation-8",
+                DonationStatus.AVAILABLE,
+                DonationStatus.ASSIGNED,
+                "volunteer-4",
+                false).orElseThrow();
+
+        assertEquals("ASSIGNED", result.getStatus());
+        assertEquals("volunteer-4", result.getVolunteerId());
+
+        ArgumentCaptor<UpdateItemRequest> requestCaptor =
+                ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(dynamoDbClient).updateItem(requestCaptor.capture());
+        UpdateItemRequest request = requestCaptor.getValue();
+        assertTrue(request.conditionExpression().contains("#status = :expectedStatus"));
+        assertEquals("AVAILABLE", request.expressionAttributeValues()
+                .get(":expectedStatus").s());
+        assertEquals("ASSIGNED", request.expressionAttributeValues().get(":status").s());
+        assertEquals("volunteer-4", request.expressionAttributeValues()
+                .get(":volunteerId").s());
+    }
+
+    @Test
+    void updateStatusRemovesVolunteerWhenAssignmentIsReleased() {
+        Map<String, AttributeValue> updatedItem = item("donation-9");
+        updatedItem.put("status", stringValue("AVAILABLE"));
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(UpdateItemResponse.builder().attributes(updatedItem).build());
+
+        Donation result = repository.updateStatus(
+                "donation-9",
+                DonationStatus.ASSIGNED,
+                DonationStatus.AVAILABLE,
+                null,
+                true).orElseThrow();
+
+        assertEquals("AVAILABLE", result.getStatus());
+        assertNull(result.getVolunteerId());
+
+        ArgumentCaptor<UpdateItemRequest> requestCaptor =
+                ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(dynamoDbClient).updateItem(requestCaptor.capture());
+        assertTrue(requestCaptor.getValue().updateExpression().contains("REMOVE #volunteerId"));
+    }
+
+    @Test
+    void otherStatusTransitionsDoNotWriteVolunteerId() {
+        Map<String, AttributeValue> updatedItem = item("donation-12");
+        updatedItem.put("status", stringValue("PICKED_UP"));
+        updatedItem.put("volunteerId", stringValue("volunteer-5"));
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(UpdateItemResponse.builder().attributes(updatedItem).build());
+
+        Donation result = repository.updateStatus(
+                "donation-12",
+                DonationStatus.ASSIGNED,
+                DonationStatus.PICKED_UP,
+                null,
+                false).orElseThrow();
+
+        assertEquals("volunteer-5", result.getVolunteerId());
+        ArgumentCaptor<UpdateItemRequest> requestCaptor =
+                ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(dynamoDbClient).updateItem(requestCaptor.capture());
+        assertEquals("SET #status = :status", requestCaptor.getValue().updateExpression());
+    }
+
+    @Test
+    void updateStatusReturnsEmptyWhenConditionalWriteFails() {
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenThrow(ConditionalCheckFailedException.builder().build());
+
+        Optional<Donation> result = repository.updateStatus(
+                "donation-10",
+                DonationStatus.AVAILABLE,
+                DonationStatus.CANCELLED,
+                null,
+                false);
+
+        assertTrue(result.isEmpty());
+    }
+
+    @Test
+    void updateStatusRejectsInvalidTransitionBeforeCallingDynamoDb() {
+        Optional<Donation> result = repository.updateStatus(
+                "donation-11",
+                DonationStatus.AVAILABLE,
+                DonationStatus.PICKED_UP,
+                null,
+                false);
+
+        assertTrue(result.isEmpty());
+        verify(dynamoDbClient, org.mockito.Mockito.never())
+                .updateItem(any(UpdateItemRequest.class));
     }
 
     private static Donation donation(

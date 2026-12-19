@@ -2,15 +2,20 @@
 package com.warmconnect.repository;
 
 import com.warmconnect.model.Donation;
+import com.warmconnect.model.DonationStatus;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -18,6 +23,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.StringJoiner;
 
 @Repository
 @Profile("!local")
@@ -111,8 +117,104 @@ public class DynamoDBDonationRepository implements DonationRepository {
         return donations;
     }
 
+    @Override
+    public Optional<Donation> updateDetails(
+            String donationId,
+            String donorName,
+            String itemType,
+            int quantity,
+            String pickupLocation) {
+        Map<String, String> attributeNames = new HashMap<>();
+        attributeNames.put("#donationId", "donationId");
+        attributeNames.put("#donorName", "donorName");
+        attributeNames.put("#itemType", "itemType");
+        attributeNames.put("#quantity", "quantity");
+        attributeNames.put("#pickupLocation", "pickupLocation");
+
+        Map<String, AttributeValue> attributeValues = new HashMap<>();
+        attributeValues.put(":donorName", stringValue(donorName));
+        attributeValues.put(":itemType", stringValue(itemType));
+        attributeValues.put(":quantity", numberValue(quantity));
+        attributeValues.put(":pickupLocation", stringValue(pickupLocation));
+
+        UpdateItemRequest request = UpdateItemRequest.builder()
+                .tableName(tableName)
+                .key(Map.of("donationId", stringValue(donationId)))
+                .updateExpression("SET #donorName = :donorName, "
+                        + "#itemType = :itemType, #quantity = :quantity, "
+                        + "#pickupLocation = :pickupLocation")
+                .conditionExpression("attribute_exists(#donationId)")
+                .expressionAttributeNames(attributeNames)
+                .expressionAttributeValues(attributeValues)
+                .returnValues(ReturnValue.ALL_NEW)
+                .build();
+
+        try {
+            UpdateItemResponse response = dynamoDbClient.updateItem(request);
+            return Optional.of(toDonation(response.attributes()));
+        } catch (ConditionalCheckFailedException exception) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public Optional<Donation> updateStatus(
+            String donationId,
+            DonationStatus expectedStatus,
+            DonationStatus status,
+            String volunteerId,
+            boolean clearVolunteerId) {
+        if (!expectedStatus.canTransitionTo(status, volunteerId, clearVolunteerId)) {
+            return Optional.empty();
+        }
+
+        Map<String, String> attributeNames = new HashMap<>();
+        attributeNames.put("#donationId", "donationId");
+        attributeNames.put("#status", "status");
+
+        Map<String, AttributeValue> attributeValues = new HashMap<>();
+        attributeValues.put(":expectedStatus", stringValue(expectedStatus.name()));
+        attributeValues.put(":status", stringValue(status.name()));
+
+        StringJoiner updateExpression = new StringJoiner(", ", "SET ", "");
+        updateExpression.add("#status = :status");
+        if (volunteerId != null) {
+            attributeNames.put("#volunteerId", "volunteerId");
+            attributeValues.put(":volunteerId", stringValue(volunteerId));
+            updateExpression.add("#volunteerId = :volunteerId");
+        }
+
+        String expression = updateExpression.toString();
+        if (clearVolunteerId) {
+            attributeNames.put("#volunteerId", "volunteerId");
+            expression += " REMOVE #volunteerId";
+        }
+
+        UpdateItemRequest request = UpdateItemRequest.builder()
+                .tableName(tableName)
+                .key(Map.of("donationId", stringValue(donationId)))
+                .updateExpression(expression)
+                .conditionExpression(
+                        "attribute_exists(#donationId) AND #status = :expectedStatus")
+                .expressionAttributeNames(attributeNames)
+                .expressionAttributeValues(attributeValues)
+                .returnValues(ReturnValue.ALL_NEW)
+                .build();
+
+        try {
+            UpdateItemResponse response = dynamoDbClient.updateItem(request);
+            return Optional.of(toDonation(response.attributes()));
+        } catch (ConditionalCheckFailedException exception) {
+            return Optional.empty();
+        }
+    }
+
     private AttributeValue stringValue(String value) {
         return AttributeValue.builder().s(value).build();
+    }
+
+    private AttributeValue numberValue(int value) {
+        return AttributeValue.builder().n(String.valueOf(value)).build();
     }
 
     private Donation toDonation(Map<String, AttributeValue> item) {
