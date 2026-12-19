@@ -4,6 +4,7 @@ import com.warmconnect.dto.DonationRequest;
 import com.warmconnect.dto.DonationStatusRequest;
 import com.warmconnect.model.Donation;
 import com.warmconnect.service.DonationService;
+import com.warmconnect.service.VolunteerManagementService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,16 +32,18 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class DonationControllerTest {
 
     private DonationService donationService;
+    private VolunteerManagementService volunteerService;
     private LocalValidatorFactoryBean validator;
     private MockMvc mockMvc;
 
     @BeforeEach
     void setUp() {
         donationService = mock(DonationService.class);
+        volunteerService = mock(VolunteerManagementService.class);
         validator = new LocalValidatorFactoryBean();
         validator.afterPropertiesSet();
         mockMvc = MockMvcBuilders.standaloneSetup(
-                        new DonationController(donationService))
+                        new DonationController(donationService, volunteerService))
                 .setValidator(validator)
                 .build();
     }
@@ -131,7 +134,7 @@ class DonationControllerTest {
 
     @Test
     void patchStatusUpdatesDonation() throws Exception {
-        when(donationService.updateDonationStatus(
+        when(volunteerService.updateDonationStatusAsAdmin(
                 org.mockito.ArgumentMatchers.eq("donation-1"),
                 any(DonationStatusRequest.class)))
                 .thenReturn(Optional.of(donation("donation-1", "ASSIGNED", "volunteer-1")));
@@ -158,7 +161,7 @@ class DonationControllerTest {
                                 """))
                 .andExpect(status().isBadRequest());
 
-        verify(donationService, never()).updateDonationStatus(
+        verify(volunteerService, never()).updateDonationStatusAsAdmin(
                 org.mockito.ArgumentMatchers.anyString(),
                 any(DonationStatusRequest.class));
     }
@@ -172,14 +175,14 @@ class DonationControllerTest {
                                 """))
                 .andExpect(status().isBadRequest());
 
-        verify(donationService, never()).updateDonationStatus(
+        verify(volunteerService, never()).updateDonationStatusAsAdmin(
                 org.mockito.ArgumentMatchers.anyString(),
                 any(DonationStatusRequest.class));
     }
 
     @Test
     void patchStatusReturnsNotFound() throws Exception {
-        when(donationService.updateDonationStatus(
+        when(volunteerService.updateDonationStatusAsAdmin(
                 org.mockito.ArgumentMatchers.eq("missing"),
                 any(DonationStatusRequest.class)))
                 .thenReturn(Optional.empty());
@@ -194,7 +197,7 @@ class DonationControllerTest {
 
     @Test
     void patchStatusReturnsConflictForInvalidTransition() throws Exception {
-        when(donationService.updateDonationStatus(
+        when(volunteerService.updateDonationStatusAsAdmin(
                 org.mockito.ArgumentMatchers.eq("donation-1"),
                 any(DonationStatusRequest.class)))
                 .thenThrow(new ResponseStatusException(HttpStatus.CONFLICT));

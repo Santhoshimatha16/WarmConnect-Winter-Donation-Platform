@@ -5,6 +5,7 @@ import com.warmconnect.dto.DonationRequest;
 import com.warmconnect.dto.DonationStatusRequest;
 import com.warmconnect.model.Donation;
 import com.warmconnect.service.DonationService;
+import com.warmconnect.service.VolunteerManagementService;
 
 import jakarta.validation.Valid;
 
@@ -19,9 +20,13 @@ import java.util.List;
 public class DonationController {
 
     private final DonationService donationService;
+    private final VolunteerManagementService volunteerService;
 
-    public DonationController(DonationService donationService) {
+    public DonationController(
+            DonationService donationService,
+            VolunteerManagementService volunteerService) {
         this.donationService = donationService;
+        this.volunteerService = volunteerService;
     }
 
     @PostMapping
@@ -63,7 +68,7 @@ public class DonationController {
     public ResponseEntity<Donation> updateDonationStatus(
             @PathVariable String id,
             @Valid @RequestBody DonationStatusRequest request) {
-        return donationService.updateDonationStatus(id, request)
+        return volunteerService.updateDonationStatusAsAdmin(id, request)
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.<Donation>notFound().build());
     }

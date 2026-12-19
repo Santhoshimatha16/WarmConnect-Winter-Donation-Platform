@@ -1,6 +1,6 @@
 # REST API Contracts
 
-This document distinguishes the API observed in source from a minimal proposed contract for the beneficiary request and admin approval requirement. Proposed routes are design notes only and are not implemented.
+This document distinguishes implemented APIs from the planned beneficiary request and approval workflow. Volunteer-management routes are implemented and protected by the existing JWT/RBAC configuration.
 
 ## Service Catalog
 
@@ -23,12 +23,22 @@ There is one backend application. No gateway, independently deployed business se
 | Backend `AuthController` | POST | `/api/auth/register` | JSON body `RegisterRequest`; public role restricted to `DONOR` or `BENEFICIARY` | `201 Created`, JSON user identity; `400 Bad Request` for invalid input or disallowed role; `409 Conflict` for duplicate email |
 | Backend `AuthController` | POST | `/api/auth/login` | JSON body `LoginRequest` | `200 OK`, JSON `AuthResponse` with signed bearer token; `400 Bad Request` for invalid body; `401 Unauthorized` for invalid credentials |
 | Backend `AuthController` | GET | `/api/auth/me` | Bearer JWT | `200 OK`, JSON `UserIdentityResponse`; `401 Unauthorized` for missing or invalid token |
+| Backend `VolunteerController` | POST | `/api/volunteers/me/profile` | Bearer JWT; JSON body `VolunteerProfileRequest` | `201 Created`, JSON `VolunteerProfileResponse`; VOLUNTEER only |
+| Backend `VolunteerController` | GET | `/api/volunteers/me/profile` | Bearer JWT | `200 OK`, JSON `VolunteerProfileResponse`; `404 Not Found` if no profile; VOLUNTEER only |
+| Backend `VolunteerController` | PUT | `/api/volunteers/me/profile` | Bearer JWT; JSON body `VolunteerProfileRequest` | `200 OK`, JSON `VolunteerProfileResponse`; `404 Not Found` if no profile; `409 Conflict` if capacity is below active assignments; VOLUNTEER only |
+| Backend `VolunteerController` | GET | `/api/volunteers/me/donations` | Bearer JWT | `200 OK`, JSON list of the caller's assigned or picked-up `VolunteerDonationResponse`; VOLUNTEER only |
+| Backend `VolunteerController` | POST | `/api/volunteers/me/donations/{donationId}/pickup` | Bearer JWT; `donationId` path parameter | `200 OK`, `VolunteerDonationResponse`; `404 Not Found` for missing or another volunteer's donation; `409 Conflict` for invalid lifecycle; VOLUNTEER only |
+| Backend `AdminVolunteerController` | POST | `/api/admin/volunteers` | Bearer JWT; JSON body `VolunteerProvisionRequest` | `201 Created`, JSON `VolunteerProfileResponse`; creates a VOLUNTEER account with a BCrypt password hash; ADMIN only |
+| Backend `AdminVolunteerController` | GET | `/api/admin/volunteers` | Bearer JWT | `200 OK`, JSON list of `VolunteerProfileResponse`; ADMIN only |
+| Backend `AdminVolunteerController` | GET | `/api/admin/volunteers/eligible?pickupLocation=...` | Bearer JWT; `pickupLocation` query parameter | `200 OK`, JSON eligible volunteer profiles; ADMIN only |
+| Backend `AdminVolunteerController` | PUT | `/api/admin/volunteers/{volunteerId}/profile` | Bearer JWT; JSON body `VolunteerProfileRequest` | `200 OK`, JSON `VolunteerProfileResponse`; `404 Not Found` if profile is absent; `409 Conflict` if capacity is below active assignments; ADMIN only |
+| Backend `AdminVolunteerController` | POST | `/api/admin/donations/{donationId}/assignment` | Bearer JWT; JSON body `VolunteerAssignmentRequest` | `200 OK`, JSON `VolunteerDonationResponse`; `404 Not Found` if donation/profile is absent; `409 Conflict` for unavailable, full, ineligible or conflicting assignment; ADMIN only |
 
-The list is unpaginated at the HTTP contract and its order is not defined. In the default profile it scans DynamoDB until all pages are read; with the `local` profile it reads the in-memory repository. Detail updates preserve `donationId`, `createdAt`, `volunteerId`, and `status`. There is no API version prefix or project-wide error response contract. Authentication endpoints use concise auth-specific validation and duplicate-email errors. Automated tests use mocked DynamoDB clients or local repositories and do not read or write the live tables.
+The list endpoints are unpaginated at the HTTP contract and their order is not defined. In the default profile, list/query repository operations read DynamoDB pages; with the `local` profile they read in-memory repositories. Detail updates preserve `donationId`, `createdAt`, `volunteerId`, and `status`. Volunteer responses omit donor names and user credential data. There is no API version prefix or project-wide error response contract. Authentication endpoints use concise auth-specific validation and duplicate-email errors. Automated tests use mocked DynamoDB clients or local repositories and do not read or write the live tables.
 
 ### Authentication and Authorization
 
-`/api/auth/register` and `/api/auth/login` are public. `/api/auth/me` requires a valid JWT. Every `/api/admin/**` path requires `ROLE_ADMIN`. Donation endpoints remain public and do not enforce role or donor ownership checks because the current `Donation` model has no authenticated donor reference; this is a documented follow-up, not a Phase 3 omission.
+`/api/auth/register` and `/api/auth/login` are public. `/api/auth/me` requires a valid JWT. Every `/api/admin/**` path requires `ROLE_ADMIN`; every `/api/volunteers/**` path requires `ROLE_VOLUNTEER`. The donation status PATCH endpoint requires ADMIN so status changes cannot bypass assignment capacity accounting. Other existing donation endpoints retain their previous access behavior and do not enforce donor ownership because the current `Donation` model has no authenticated donor reference; donor ownership authorization remains a follow-up.
 
 ### Donation Status Lifecycle
 
@@ -42,7 +52,13 @@ The only accepted statuses are `AVAILABLE`, `ASSIGNED`, `PICKED_UP`, `DISTRIBUTE
 | `DISTRIBUTED` | None |
 | `CANCELLED` | None |
 
-`AVAILABLE -> ASSIGNED` requires a nonblank `volunteerId` in the patch body. `ASSIGNED -> AVAILABLE` clears the stored volunteer ID. Other allowed transitions preserve it. Self-transitions and all unlisted transitions return `409 Conflict`; malformed/unsupported status values and invalid request bodies return `400 Bad Request`.
+`AVAILABLE -> ASSIGNED` is available only through the ADMIN assignment endpoint or ADMIN status PATCH and requires an eligible volunteer. A volunteer must be enabled, available, below capacity, and serve the normalized pickup-location area. The DynamoDB implementation conditionally updates the donation and increments volunteer capacity in one transaction. `ASSIGNED -> PICKED_UP` can only be performed by the assigned volunteer. `ASSIGNED -> AVAILABLE|CANCELLED` and `PICKED_UP -> DISTRIBUTED` remain ADMIN transitions and atomically release capacity. `ASSIGNED -> AVAILABLE` clears the stored volunteer ID; other allowed transitions preserve it. Self-transitions and all unlisted transitions return `409 Conflict`; malformed/unsupported status values and invalid request bodies return `400 Bad Request`.
+
+### Volunteer Profile and Assignment Rules
+
+Volunteer profiles are keyed by the authenticated volunteer user ID; clients cannot choose another identity on self-service routes. Service areas are normalized by trimming and case-folding, then compared to the donation's pickup location (exact normalized match; no geospatial matching is implemented). Creating a profile counts any existing assigned/picked-up donations before accepting its capacity. Marking a volunteer unavailable blocks new assignments and leaves current assignments untouched. An assignment that loses a race or violates current availability/capacity returns `409 Conflict`.
+
+Volunteer profile responses include profile and capacity fields only. Volunteer donation responses exclude donor name and `volunteerId`; the dashboard query filters by the validated JWT subject and returns only `ASSIGNED` or `PICKED_UP` donations for that user. A request for another volunteer's pickup operation returns `404` to avoid disclosing assignment ownership.
 
 ## Proposed API Contracts - Not Implemented
 

@@ -3,6 +3,8 @@ package com.warmconnect.security;
 import com.warmconnect.TestJwtKey;
 import com.warmconnect.model.User;
 import com.warmconnect.model.UserRole;
+import com.warmconnect.model.Donation;
+import com.warmconnect.repository.DonationRepository;
 import com.warmconnect.repository.UserRepository;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -25,6 +27,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -50,6 +53,8 @@ class AuthSecurityIntegrationTest {
     private ObjectMapper objectMapper;
     @Autowired
     private UserRepository userRepository;
+    @Autowired
+    private DonationRepository donationRepository;
     @Autowired
     private PasswordEncoder passwordEncoder;
     @Autowired
@@ -211,6 +216,150 @@ class AuthSecurityIntegrationTest {
     @Test
     void donationEndpointsRemainPublicForPhaseTwoCompatibility() throws Exception {
         mockMvc.perform(get("/api/donations")).andExpect(status().isOk());
+    }
+
+    @Test
+    void volunteerEndpointsRequireVolunteerRoleAndScopeAssignmentsToOwnUserId()
+            throws Exception {
+        mockMvc.perform(get("/api/volunteers/me/profile"))
+                .andExpect(status().isUnauthorized());
+
+        User donor = user(UserRole.DONOR);
+        userRepository.save(donor);
+        String donorToken = jwtService.createAccessToken(donor).accessToken();
+        mockMvc.perform(get("/api/volunteers/me/profile")
+                        .header("Authorization", "Bearer " + donorToken))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/volunteers/me/profile")
+                        .header("Authorization", "Bearer invalid.token.value"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/volunteers/me/profile")
+                        .header("Authorization", "Bearer " + donorToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "available":true,
+                                  "serviceAreas":[],
+                                  "maxActiveAssignments":0
+                                }
+                                """))
+                .andExpect(status().isForbidden());
+
+        User volunteer = user(UserRole.VOLUNTEER);
+        userRepository.save(volunteer);
+        String volunteerToken = jwtService.createAccessToken(volunteer).accessToken();
+        mockMvc.perform(post("/api/volunteers/me/profile")
+                        .header("Authorization", "Bearer " + volunteerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "available":true,
+                                  "serviceAreas":[],
+                                  "maxActiveAssignments":0
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(post("/api/volunteers/me/profile")
+                        .header("Authorization", "Bearer " + volunteerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "available":true,
+                                  "serviceAreas":["North"],
+                                  "maxActiveAssignments":2
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.volunteerId").value(volunteer.getUserId()));
+
+        String ownDonationId = "own-assignment-" + UUID.randomUUID();
+        String otherDonationId = "other-assignment-" + UUID.randomUUID();
+        donationRepository.save(donation(ownDonationId, volunteer.getUserId()));
+        donationRepository.save(donation(otherDonationId, "different-volunteer"));
+
+        mockMvc.perform(get("/api/volunteers/me/donations")
+                        .header("Authorization", "Bearer " + volunteerToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].donationId").value(ownDonationId))
+                .andExpect(jsonPath("$[1]").doesNotExist());
+
+        mockMvc.perform(post("/api/volunteers/me/donations/{id}/pickup", ownDonationId)
+                        .header("Authorization", "Bearer " + volunteerToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PICKED_UP"));
+        mockMvc.perform(post("/api/volunteers/me/donations/{id}/pickup", otherDonationId)
+                        .header("Authorization", "Bearer " + volunteerToken))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void adminCanProvisionVolunteerButDonorCannotManageVolunteers() throws Exception {
+        User donor = user(UserRole.DONOR);
+        userRepository.save(donor);
+        String donorToken = jwtService.createAccessToken(donor).accessToken();
+        mockMvc.perform(get("/api/admin/volunteers")
+                        .header("Authorization", "Bearer " + donorToken))
+                .andExpect(status().isForbidden());
+
+        User admin = user(UserRole.ADMIN);
+        userRepository.save(admin);
+        String adminToken = jwtService.createAccessToken(admin).accessToken();
+        String email = newEmail();
+        String password = newPassword();
+        MvcResult result = mockMvc.perform(post("/api/admin/volunteers")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "fullName", "Provisioned Volunteer",
+                                "email", email,
+                                "phone", "+14155550123",
+                                "password", password,
+                                "serviceAreas", List.of("North"),
+                                "maxActiveAssignments", 3))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.available").value(true))
+                .andReturn();
+
+        assertFalse(result.getResponse().getContentAsString().contains(password));
+        User provisioned = userRepository.findByEmail(email).orElseThrow();
+        assertEquals(UserRole.VOLUNTEER, provisioned.getRole());
+        assertTrue(passwordEncoder.matches(password, provisioned.getPasswordHash()));
+
+        String donationId = "admin-assignment-" + UUID.randomUUID();
+        donationRepository.save(availableDonation(donationId));
+        mockMvc.perform(post("/api/admin/donations/{id}/assignment", donationId)
+                        .header("Authorization", "Bearer " + donorToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "volunteerId", provisioned.getUserId()))))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/admin/donations/{id}/assignment", donationId)
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "volunteerId", provisioned.getUserId()))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.donationId").value(donationId))
+                .andExpect(jsonPath("$.status").value("ASSIGNED"));
+    }
+
+    private Donation donation(String id, String volunteerId) {
+        Donation donation = new Donation();
+        donation.setDonationId(id);
+        donation.setDonorName("Private donor");
+        donation.setItemType("BLANKET");
+        donation.setQuantity(1);
+        donation.setPickupLocation("North");
+        donation.setVolunteerId(volunteerId);
+        donation.setStatus("ASSIGNED");
+        donation.setCreatedAt(Instant.now());
+        return donation;
+    }
+
+    private Donation availableDonation(String id) {
+        Donation donation = donation(id, null);
+        donation.setStatus("AVAILABLE");
+        return donation;
     }
 
     private void register(String email, String password, UserRole role) throws Exception {
