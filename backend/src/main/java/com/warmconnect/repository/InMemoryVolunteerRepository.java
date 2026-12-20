@@ -3,14 +3,17 @@ package com.warmconnect.repository;
 import com.warmconnect.exception.VolunteerConflictException;
 import com.warmconnect.model.Donation;
 import com.warmconnect.model.DonationStatus;
+import com.warmconnect.model.PickupScheduleStatus;
 import com.warmconnect.model.VolunteerProfile;
+import com.warmconnect.util.LocationTextMatcher;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Repository
@@ -67,13 +70,12 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
 
     @Override
     public synchronized List<VolunteerProfile> findEligibleProfiles(String pickupLocation) {
-        String area = normalizeArea(pickupLocation);
         return profiles.values().stream()
                 .filter(VolunteerProfile::isAvailable)
                 .filter(profile -> profile.getActiveAssignments()
                         < profile.getMaxActiveAssignments())
-                .filter(profile -> profile.getServiceAreas().stream()
-                        .anyMatch(serviceArea -> normalizeArea(serviceArea).equals(area)))
+                .filter(profile -> LocationTextMatcher.servesArea(
+                        profile.getServiceAreas(), pickupLocation))
                 .map(this::copy)
                 .toList();
     }
@@ -88,7 +90,7 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
                 || !profile.isAvailable()
                 || profile.getActiveAssignments() >= profile.getMaxActiveAssignments()
                 || profile.getServiceAreas().stream()
-                        .noneMatch(area -> normalizeArea(area).equals(normalizeArea(pickupLocation)))) {
+                        .noneMatch(area -> LocationTextMatcher.matches(area, pickupLocation))) {
             return Optional.empty();
         }
 
@@ -110,10 +112,41 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
             DonationStatus expectedStatus,
             DonationStatus targetStatus,
             boolean clearVolunteerId) {
+        return transitionDonation(
+                donationId,
+                volunteerId,
+                expectedStatus,
+                targetStatus,
+                clearVolunteerId,
+                null,
+                null);
+    }
+
+    @Override
+    public synchronized Optional<Donation> transitionDonation(
+            String donationId,
+            String volunteerId,
+            DonationStatus expectedStatus,
+            DonationStatus targetStatus,
+            boolean clearVolunteerId,
+            Instant expectedPickupScheduledAt,
+            PickupScheduleStatus expectedPickupScheduleStatus) {
         if (!expectedStatus.canTransitionTo(targetStatus)
                 || (clearVolunteerId
                 && !(expectedStatus == DonationStatus.ASSIGNED
                 && targetStatus == DonationStatus.AVAILABLE))) {
+            return Optional.empty();
+        }
+
+        Optional<Donation> currentDonation = donationRepository.findById(donationId);
+        if (currentDonation.isEmpty()
+                || !volunteerId.equals(currentDonation.get().getVolunteerId())
+                || !java.util.Objects.equals(
+                        expectedPickupScheduledAt,
+                        currentDonation.get().getPickupScheduledAt())
+                || !java.util.Objects.equals(
+                        expectedPickupScheduleStatus,
+                        currentDonation.get().getPickupScheduleStatus())) {
             return Optional.empty();
         }
 
@@ -130,10 +163,86 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
                 targetStatus,
                 null,
                 clearVolunteerId);
+        if (updated.isPresent() && isActiveSchedule(currentDonation.get())) {
+            updated.get().setPickupScheduleStatus(
+                    targetStatus == DonationStatus.PICKED_UP
+                            ? PickupScheduleStatus.COMPLETED
+                            : PickupScheduleStatus.CANCELLED);
+        }
         if (updated.isPresent() && releasesCapacity) {
             profile.setActiveAssignments(profile.getActiveAssignments() - 1);
         }
         return updated;
+    }
+
+    @Override
+    public synchronized Optional<Donation> schedulePickup(
+            String donationId,
+            String volunteerId,
+            Instant scheduledAt,
+            String pickupLocation) {
+        if (scheduledAt == null
+                || scheduledAt.getEpochSecond() % 60 != 0
+                || scheduledAt.getNano() != 0
+                || pickupLocation == null
+                || pickupLocation.isBlank()) {
+            return Optional.empty();
+        }
+        VolunteerProfile profile = profiles.get(volunteerId);
+        Optional<Donation> candidate = donationRepository.findById(donationId);
+        if (profile == null || candidate.isEmpty()) {
+            return Optional.empty();
+        }
+
+        Donation donation = candidate.get();
+        if (!volunteerId.equals(donation.getVolunteerId())
+                || !DonationStatus.ASSIGNED.name().equals(donation.getStatus())
+                || !java.util.Objects.equals(pickupLocation, donation.getPickupLocation())
+                || (donation.getPickupScheduledAt() != null
+                && donation.getPickupScheduleStatus() != PickupScheduleStatus.CANCELLED)
+                || hasOverlappingSchedule(volunteerId, donationId, scheduledAt)) {
+            return Optional.empty();
+        }
+
+        donation.setPickupScheduledAt(scheduledAt);
+        donation.setPickupScheduleStatus(PickupScheduleStatus.SCHEDULED);
+        return Optional.of(donation);
+    }
+
+    @Override
+    public synchronized Optional<Donation> transitionPickupSchedule(
+            String donationId,
+            String volunteerId,
+            Instant scheduledAt,
+            PickupScheduleStatus expectedStatus,
+            PickupScheduleStatus targetStatus) {
+        Optional<Donation> current = donationRepository.findById(donationId);
+        if (current.isEmpty()) {
+            return Optional.empty();
+        }
+        Donation donation = current.get();
+        if (!volunteerId.equals(donation.getVolunteerId())
+                || !DonationStatus.ASSIGNED.name().equals(donation.getStatus())
+                || !scheduledAt.equals(donation.getPickupScheduledAt())
+                || donation.getPickupScheduleStatus() != expectedStatus
+                || !isValidScheduleTransition(expectedStatus, targetStatus)) {
+            return Optional.empty();
+        }
+
+        if (targetStatus == PickupScheduleStatus.IN_PROGRESS) {
+            donation.setPickupScheduleStatus(targetStatus);
+            return Optional.of(donation);
+        }
+
+        Optional<Donation> pickedUp = donationRepository.updateStatus(
+                donationId,
+                DonationStatus.ASSIGNED,
+                DonationStatus.PICKED_UP,
+                null,
+                false);
+        pickedUp.ifPresent(updated ->
+                updated.setPickupScheduleStatus(PickupScheduleStatus.COMPLETED));
+        return pickedUp;
     }
 
     @Override
@@ -142,6 +251,13 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
                 .filter(donation -> volunteerId.equals(donation.getVolunteerId()))
                 .filter(donation -> DonationStatus.ASSIGNED.name().equals(donation.getStatus())
                         || DonationStatus.PICKED_UP.name().equals(donation.getStatus()))
+                .toList();
+    }
+
+    @Override
+    public synchronized List<Donation> findDonationsByVolunteerId(String volunteerId) {
+        return donationRepository.findAll().stream()
+                .filter(donation -> volunteerId.equals(donation.getVolunteerId()))
                 .toList();
     }
 
@@ -160,6 +276,35 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
                 && targetStatus == DonationStatus.DISTRIBUTED;
     }
 
+    private boolean hasOverlappingSchedule(
+            String volunteerId,
+            String ignoredDonationId,
+            Instant scheduledAt) {
+        Instant proposedEnd = scheduledAt.plus(Duration.ofHours(1));
+        return donationRepository.findAll().stream()
+                .filter(donation -> !ignoredDonationId.equals(donation.getDonationId()))
+                .filter(donation -> volunteerId.equals(donation.getVolunteerId()))
+                .filter(InMemoryVolunteerRepository::isActiveSchedule)
+                .map(Donation::getPickupScheduledAt)
+                .anyMatch(existingStart -> existingStart.isBefore(proposedEnd)
+                        && scheduledAt.isBefore(existingStart.plus(Duration.ofHours(1))));
+    }
+
+    private static boolean isActiveSchedule(Donation donation) {
+        return donation.getPickupScheduledAt() != null
+                && (donation.getPickupScheduleStatus() == PickupScheduleStatus.SCHEDULED
+                || donation.getPickupScheduleStatus() == PickupScheduleStatus.IN_PROGRESS);
+    }
+
+    private static boolean isValidScheduleTransition(
+            PickupScheduleStatus expectedStatus,
+            PickupScheduleStatus targetStatus) {
+        return expectedStatus == PickupScheduleStatus.SCHEDULED
+                        && targetStatus == PickupScheduleStatus.IN_PROGRESS
+                || expectedStatus == PickupScheduleStatus.IN_PROGRESS
+                        && targetStatus == PickupScheduleStatus.COMPLETED;
+    }
+
     private VolunteerProfile copy(VolunteerProfile source) {
         VolunteerProfile copy = new VolunteerProfile();
         copy.setVolunteerId(source.getVolunteerId());
@@ -170,7 +315,4 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
         return copy;
     }
 
-    private static String normalizeArea(String area) {
-        return area.trim().toLowerCase(Locale.ROOT);
-    }
 }

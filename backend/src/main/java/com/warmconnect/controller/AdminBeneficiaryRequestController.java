@@ -6,6 +6,8 @@ import com.warmconnect.dto.DonationMatchCandidate;
 import com.warmconnect.dto.DonationMatchRequest;
 import com.warmconnect.model.BeneficiaryRequestStatus;
 import com.warmconnect.service.BeneficiaryRequestService;
+import com.warmconnect.service.NotificationService;
+import com.warmconnect.service.image.BeneficiaryRequestImageService;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -26,9 +28,16 @@ import java.util.List;
 public class AdminBeneficiaryRequestController {
 
     private final BeneficiaryRequestService requestService;
+    private final BeneficiaryRequestImageService imageService;
+    private final NotificationService notificationService;
 
-    public AdminBeneficiaryRequestController(BeneficiaryRequestService requestService) {
+    public AdminBeneficiaryRequestController(
+            BeneficiaryRequestService requestService,
+            BeneficiaryRequestImageService imageService,
+            NotificationService notificationService) {
         this.requestService = requestService;
+        this.imageService = imageService;
+        this.notificationService = notificationService;
     }
 
     @GetMapping
@@ -44,7 +53,10 @@ public class AdminBeneficiaryRequestController {
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable String requestId) {
         return requestService.approve(requestId, jwt.getSubject())
-                .map(BeneficiaryRequestResponse::from)
+                .map(request -> {
+                    notificationService.beneficiaryRequestApproved(request);
+                    return BeneficiaryRequestResponse.from(request);
+                })
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
@@ -55,7 +67,10 @@ public class AdminBeneficiaryRequestController {
             @PathVariable String requestId,
             @Valid @RequestBody BeneficiaryRequestRejection rejection) {
         return requestService.reject(requestId, jwt.getSubject(), rejection.reason())
-                .map(BeneficiaryRequestResponse::from)
+                .map(request -> {
+                    notificationService.beneficiaryRequestRejected(request);
+                    return BeneficiaryRequestResponse.from(request);
+                })
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
@@ -66,12 +81,23 @@ public class AdminBeneficiaryRequestController {
         return ResponseEntity.ok(requestService.getMatchingDonations(requestId));
     }
 
+    @GetMapping("/{requestId}/image")
+    public ResponseEntity<byte[]> getRequestImage(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable String requestId) {
+        return ImageHttpResponse.from(
+                imageService.getImage(requestId, jwt.getSubject(), true));
+    }
+
     @PutMapping("/{requestId}/match")
     public ResponseEntity<BeneficiaryRequestResponse> match(
             @PathVariable String requestId,
             @Valid @RequestBody DonationMatchRequest matchRequest) {
         return requestService.matchDonation(requestId, matchRequest.donationId())
-                .map(BeneficiaryRequestResponse::from)
+                .map(request -> {
+                    notificationService.donationMatched(request);
+                    return BeneficiaryRequestResponse.from(request);
+                })
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
@@ -81,7 +107,10 @@ public class AdminBeneficiaryRequestController {
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable String requestId) {
         return requestService.fulfill(requestId, jwt.getSubject())
-                .map(BeneficiaryRequestResponse::from)
+                .map(request -> {
+                    notificationService.beneficiaryRequestFulfilled(request);
+                    return BeneficiaryRequestResponse.from(request);
+                })
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }

@@ -31,6 +31,31 @@ public class InMemoryDonationRepository implements DonationRepository {
     }
 
     @Override
+    public Optional<Donation> attachImage(
+            String donationId,
+            String expectedDonorId,
+            String imageKey) {
+        AtomicReference<Donation> updated = new AtomicReference<>();
+        donations.computeIfPresent(donationId, (id, donation) -> {
+            if (donation.getImageKey() == null
+                    && (expectedDonorId == null
+                    || expectedDonorId.equals(donation.getDonorId()))) {
+                donation.setImageKey(imageKey);
+                updated.set(donation);
+            }
+            return donation;
+        });
+        return Optional.ofNullable(updated.get());
+    }
+
+    @Override
+    public List<Donation> findByDonorId(String donorId) {
+        return donations.values().stream()
+                .filter(donation -> donorId.equals(donation.getDonorId()))
+                .toList();
+    }
+
+    @Override
     public List<Donation> findAll() {
         return new ArrayList<>(donations.values());
     }
@@ -38,14 +63,16 @@ public class InMemoryDonationRepository implements DonationRepository {
     @Override
     public Optional<Donation> updateDetails(
             String donationId,
-            String donorName,
+            String expectedDonorId,
             String itemType,
             int quantity,
             String pickupLocation) {
         AtomicReference<Donation> updated = new AtomicReference<>();
         donations.computeIfPresent(donationId, (id, donation) -> {
-            if (donation.getMatchedRequestId() == null) {
-                donation.setDonorName(donorName);
+            if (DonationStatus.AVAILABLE.name().equals(donation.getStatus())
+                    && donation.getMatchedRequestId() == null
+                    && (expectedDonorId == null
+                    || expectedDonorId.equals(donation.getDonorId()))) {
                 donation.setItemType(itemType);
                 donation.setQuantity(quantity);
                 donation.setPickupLocation(pickupLocation);
@@ -54,6 +81,21 @@ public class InMemoryDonationRepository implements DonationRepository {
             return donation;
         });
         return Optional.ofNullable(updated.get());
+    }
+
+    @Override
+    public Optional<Donation> cancelAvailableDonation(String donationId, String donorId) {
+        AtomicReference<Donation> cancelled = new AtomicReference<>();
+        donations.computeIfPresent(donationId, (id, donation) -> {
+            if (donorId.equals(donation.getDonorId())
+                    && DonationStatus.AVAILABLE.name().equals(donation.getStatus())
+                    && donation.getMatchedRequestId() == null) {
+                donation.setStatus(DonationStatus.CANCELLED.name());
+                cancelled.set(donation);
+            }
+            return donation;
+        });
+        return Optional.ofNullable(cancelled.get());
     }
 
     @Override

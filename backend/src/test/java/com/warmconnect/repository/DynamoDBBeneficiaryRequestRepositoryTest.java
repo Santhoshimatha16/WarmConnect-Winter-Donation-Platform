@@ -16,6 +16,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -86,6 +87,31 @@ class DynamoDBBeneficiaryRequestRepositoryTest {
     }
 
     @Test
+    void attachImageRequiresTheBeneficiaryOwnerAndStoresAnObjectKey() {
+        Map<String, AttributeValue> updated = new HashMap<>(
+                requestItem("request-image", "PENDING"));
+        updated.put("imageKey", stringValue("beneficiary-requests/server-generated.png"));
+        when(client.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse
+                        .builder()
+                        .attributes(updated)
+                        .build());
+
+        var result = repository.attachImage(
+                "request-image",
+                "beneficiary-1",
+                "beneficiary-requests/server-generated.png").orElseThrow();
+
+        assertEquals("beneficiary-requests/server-generated.png", result.getImageKey());
+        var captor = ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(client).updateItem(captor.capture());
+        assertTrue(captor.getValue().conditionExpression()
+                .contains("#beneficiaryId = :beneficiaryId"));
+        assertTrue(captor.getValue().conditionExpression()
+                .contains("attribute_not_exists(#imageKey)"));
+    }
+
+    @Test
     void matchingAtomicallyConditionsBothDonationAndApprovedRequest() {
         when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
                 .thenReturn(software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse
@@ -132,6 +158,26 @@ class DynamoDBBeneficiaryRequestRepositoryTest {
                 repository.matchDonation(
                         "request-4",
                         "donation-4",
+                        "BLANKET",
+                        2,
+                        Instant.now());
+
+        assertTrue(result.isEmpty());
+    }
+
+    @Test
+    void transactionConflictCancellationIsReportedAsConflictResult() {
+        when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(TransactionCanceledException.builder()
+                        .cancellationReasons(CancellationReason.builder()
+                                .code("TransactionConflict")
+                                .build())
+                        .build());
+
+        Optional<com.warmconnect.model.BeneficiaryRequest> result =
+                repository.matchDonation(
+                        "request-5",
+                        "donation-5",
                         "BLANKET",
                         2,
                         Instant.now());

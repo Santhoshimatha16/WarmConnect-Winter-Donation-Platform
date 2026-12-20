@@ -1,5 +1,7 @@
 package com.warmconnect.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 import java.time.Instant;
 
 public class BeneficiaryRequest {
@@ -19,6 +21,8 @@ public class BeneficiaryRequest {
     private String matchedDonationId;
     private String fulfilledBy;
     private Instant fulfilledAt;
+    @JsonIgnore
+    private String imageKey;
 
     public String getRequestId() {
         return requestId;
@@ -138,5 +142,18 @@ public class BeneficiaryRequest {
 
     public void setFulfilledAt(Instant fulfilledAt) {
         this.fulfilledAt = fulfilledAt;
+    }
+
+    @JsonIgnore
+    public String getImageKey() {
+        return imageKey;
+    }
+
+    public void setImageKey(String imageKey) {
+        this.imageKey = imageKey;
+    }
+
+    public boolean isImageAvailable() {
+        return imageKey != null;
     }
 }

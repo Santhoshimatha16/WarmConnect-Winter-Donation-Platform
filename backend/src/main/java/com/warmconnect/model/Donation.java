@@ -8,6 +8,7 @@ import java.time.Instant;
 public class Donation {
 
     private String donationId;
+    private String donorId;
     private String donorName;
     private String itemType;
     private int quantity;
@@ -15,8 +16,12 @@ public class Donation {
     private String volunteerId;
     @JsonIgnore
     private String matchedRequestId;
+    @JsonIgnore
+    private String imageKey;
     private String status;
     private Instant createdAt;
+    private Instant pickupScheduledAt;
+    private PickupScheduleStatus pickupScheduleStatus;
 
     public Donation() {
     }
@@ -31,6 +36,14 @@ public class Donation {
 
     public String getDonorName() {
         return donorName;
+    }
+
+    public String getDonorId() {
+        return donorId;
+    }
+
+    public void setDonorId(String donorId) {
+        this.donorId = donorId;
     }
 
     public void setDonorName(String donorName) {
@@ -91,5 +104,34 @@ public class Donation {
 
     public void setCreatedAt(Instant createdAt) {
         this.createdAt = createdAt;
+    }
+
+    public Instant getPickupScheduledAt() {
+        return pickupScheduledAt;
+    }
+
+    public void setPickupScheduledAt(Instant pickupScheduledAt) {
+        this.pickupScheduledAt = pickupScheduledAt;
+    }
+
+    public PickupScheduleStatus getPickupScheduleStatus() {
+        return pickupScheduleStatus;
+    }
+
+    public void setPickupScheduleStatus(PickupScheduleStatus pickupScheduleStatus) {
+        this.pickupScheduleStatus = pickupScheduleStatus;
+    }
+
+    @JsonIgnore
+    public String getImageKey() {
+        return imageKey;
+    }
+
+    public void setImageKey(String imageKey) {
+        this.imageKey = imageKey;
+    }
+
+    public boolean isImageAvailable() {
+        return imageKey != null;
     }
 }

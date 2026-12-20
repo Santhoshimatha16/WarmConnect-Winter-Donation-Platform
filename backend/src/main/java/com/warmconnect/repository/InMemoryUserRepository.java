@@ -2,10 +2,12 @@ package com.warmconnect.repository;
 
 import com.warmconnect.exception.DuplicateEmailException;
 import com.warmconnect.model.User;
+import com.warmconnect.model.UserRole;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
 import java.util.Locale;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -43,6 +45,15 @@ public class InMemoryUserRepository implements UserRepository {
             return Optional.empty();
         }
         return Optional.ofNullable(usersByEmail.get(normalizeEmail(email)));
+    }
+
+    @Override
+    public List<String> findEnabledUserIdsByRole(UserRole role) {
+        return usersById.values().stream()
+                .filter(User::isEnabled)
+                .filter(user -> user.getRole() == role)
+                .map(User::getUserId)
+                .toList();
     }
 
     private static String normalizeEmail(String email) {

@@ -11,6 +11,7 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
@@ -20,6 +21,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -120,6 +122,39 @@ public class DynamoDBUserRepository implements UserRepository {
             throw new IllegalStateException("Email reservation is missing its user reference");
         }
         return findById(ownerUserId);
+    }
+
+    @Override
+    public List<String> findEnabledUserIdsByRole(UserRole role) {
+        List<String> userIds = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            ScanRequest.Builder builder = ScanRequest.builder()
+                    .tableName(tableName)
+                    .filterExpression(
+                            "#recordType = :user AND #role = :role AND #enabled = :enabled")
+                    .projectionExpression("#userId")
+                    .expressionAttributeNames(Map.of(
+                            "#recordType", "recordType",
+                            "#role", "role",
+                            "#enabled", "enabled",
+                            "#userId", "userId"))
+                    .expressionAttributeValues(Map.of(
+                            ":user", stringValue(USER_RECORD_TYPE),
+                            ":role", stringValue(role.name()),
+                            ":enabled", AttributeValue.builder().bool(true).build()))
+                    .consistentRead(true);
+            if (startKey != null && !startKey.isEmpty()) {
+                builder.exclusiveStartKey(startKey);
+            }
+            var response = dynamoDbClient.scan(builder.build());
+            response.items().stream()
+                    .map(item -> readString(item, "userId"))
+                    .filter(userId -> userId != null && !userId.isBlank())
+                    .forEach(userIds::add);
+            startKey = response.lastEvaluatedKey();
+        } while (startKey != null && !startKey.isEmpty());
+        return userIds;
     }
 
     private TransactWriteItem conditionalPut(Map<String, AttributeValue> item) {

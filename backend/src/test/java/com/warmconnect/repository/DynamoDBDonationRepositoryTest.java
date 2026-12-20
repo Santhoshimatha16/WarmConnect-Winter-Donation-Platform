@@ -12,6 +12,8 @@ import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
@@ -37,6 +39,7 @@ import static org.mockito.Mockito.when;
 class DynamoDBDonationRepositoryTest {
 
     private static final String TABLE_NAME = "WarmConnectDonations";
+    private static final String DONOR_INDEX_NAME = "donorId-index";
 
     private DynamoDbClient dynamoDbClient;
     private DynamoDBDonationRepository repository;
@@ -44,7 +47,8 @@ class DynamoDBDonationRepositoryTest {
     @BeforeEach
     void setUp() {
         dynamoDbClient = mock(DynamoDbClient.class);
-        repository = new DynamoDBDonationRepository(dynamoDbClient, TABLE_NAME);
+        repository = new DynamoDBDonationRepository(
+                dynamoDbClient, TABLE_NAME, DONOR_INDEX_NAME);
     }
 
     @Test
@@ -64,6 +68,7 @@ class DynamoDBDonationRepositoryTest {
 
         assertEquals(TABLE_NAME, request.tableName());
         assertEquals("donation-1", item.get("donationId").s());
+        assertEquals("donor-1", item.get("donorId").s());
         assertEquals("Donor", item.get("donorName").s());
         assertEquals("BLANKET", item.get("itemType").s());
         assertEquals("3", item.get("quantity").n());
@@ -77,6 +82,7 @@ class DynamoDBDonationRepositoryTest {
     @Test
     void saveOmitsNullOptionalFields() {
         Donation donation = donation("donation-2", null, null);
+        donation.setDonorId(null);
         when(dynamoDbClient.putItem(any(PutItemRequest.class)))
                 .thenReturn(PutItemResponse.builder().build());
 
@@ -88,7 +94,30 @@ class DynamoDBDonationRepositoryTest {
         Map<String, AttributeValue> item = requestCaptor.getValue().item();
 
         assertFalse(item.containsKey("volunteerId"));
+        assertFalse(item.containsKey("donorId"));
         assertFalse(item.containsKey("createdAt"));
+    }
+
+    @Test
+    void attachImageConditionallyStoresOnlyThePrivateObjectKey() {
+        Map<String, AttributeValue> updated = item("donation-image");
+        updated.put("imageKey", stringValue("donations/server-generated.png"));
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(UpdateItemResponse.builder().attributes(updated).build());
+
+        Donation result = repository.attachImage(
+                "donation-image", "donor-1", "donations/server-generated.png")
+                .orElseThrow();
+
+        assertTrue(result.isImageAvailable());
+        assertEquals("donations/server-generated.png", result.getImageKey());
+        ArgumentCaptor<UpdateItemRequest> requestCaptor =
+                ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(dynamoDbClient).updateItem(requestCaptor.capture());
+        UpdateItemRequest request = requestCaptor.getValue();
+        assertTrue(request.conditionExpression().contains("attribute_not_exists(#imageKey)"));
+        assertTrue(request.conditionExpression().contains("#donorId = :donorId"));
+        assertEquals(ReturnValue.ALL_NEW, request.returnValues());
     }
 
     @Test
@@ -116,6 +145,7 @@ class DynamoDBDonationRepositoryTest {
         Donation result = repository.findById("donation-3").orElseThrow();
 
         assertEquals("donation-3", result.getDonationId());
+        assertNull(result.getDonorId());
         assertEquals("Donor", result.getDonorName());
         assertEquals("JACKET", result.getItemType());
         assertEquals(2, result.getQuantity());
@@ -168,9 +198,34 @@ class DynamoDBDonationRepositoryTest {
     }
 
     @Test
-    void updateDetailsOnlyWritesEditableFieldsAndRequiresExistingItem() {
+    void findByDonorIdQueriesEveryIndexPage() {
+        Map<String, AttributeValue> firstPageKey =
+                Map.of("donationId", stringValue("donation-4"));
+        when(dynamoDbClient.query(any(QueryRequest.class)))
+                .thenReturn(QueryResponse.builder()
+                        .items(List.of(item("donation-4")))
+                        .lastEvaluatedKey(firstPageKey)
+                        .build())
+                .thenReturn(QueryResponse.builder()
+                        .items(List.of(item("donation-5")))
+                        .build());
+
+        List<Donation> result = repository.findByDonorId("donor-1");
+
+        assertEquals(2, result.size());
+        ArgumentCaptor<QueryRequest> requestCaptor =
+                ArgumentCaptor.forClass(QueryRequest.class);
+        verify(dynamoDbClient, times(2)).query(requestCaptor.capture());
+        QueryRequest first = requestCaptor.getAllValues().get(0);
+        assertEquals(DONOR_INDEX_NAME, first.indexName());
+        assertEquals("donor-1", first.expressionAttributeValues().get(":donorId").s());
+        assertEquals(firstPageKey,
+                requestCaptor.getAllValues().get(1).exclusiveStartKey());
+    }
+
+    @Test
+    void updateDetailsOnlyWritesEditableFieldsAndRequiresAvailableUnmatchedItem() {
         Map<String, AttributeValue> updatedItem = item("donation-7");
-        updatedItem.put("donorName", stringValue("Updated donor"));
         updatedItem.put("itemType", stringValue("JACKET"));
         updatedItem.put("quantity", numberValue("5"));
         updatedItem.put("pickupLocation", stringValue("Updated pickup"));
@@ -180,10 +235,10 @@ class DynamoDBDonationRepositoryTest {
                 .thenReturn(UpdateItemResponse.builder().attributes(updatedItem).build());
 
         Donation result = repository.updateDetails(
-                "donation-7", "Updated donor", "JACKET", 5, "Updated pickup")
+                "donation-7", null, "JACKET", 5, "Updated pickup")
                 .orElseThrow();
 
-        assertEquals("Updated donor", result.getDonorName());
+        assertEquals("Donor", result.getDonorName());
         assertEquals("JACKET", result.getItemType());
         assertEquals(5, result.getQuantity());
         assertEquals("Updated pickup", result.getPickupLocation());
@@ -199,7 +254,10 @@ class DynamoDBDonationRepositoryTest {
         assertEquals("donation-7", request.key().get("donationId").s());
         assertEquals(ReturnValue.ALL_NEW, request.returnValues());
         assertTrue(request.conditionExpression().contains("attribute_exists"));
-        assertTrue(request.updateExpression().contains("#donorName"));
+        assertTrue(request.conditionExpression().contains("#status = :available"));
+        assertTrue(request.conditionExpression().contains(
+                "attribute_not_exists(#beneficiaryRequestId)"));
+        assertFalse(request.updateExpression().contains("#donorName"));
         assertTrue(request.updateExpression().contains("#itemType"));
         assertTrue(request.updateExpression().contains("#quantity"));
         assertTrue(request.updateExpression().contains("#pickupLocation"));
@@ -214,9 +272,55 @@ class DynamoDBDonationRepositoryTest {
                 .thenThrow(ConditionalCheckFailedException.builder().build());
 
         Optional<Donation> result = repository.updateDetails(
-                "missing", "Donor", "BLANKET", 1, "Pickup");
+                "missing", null, "BLANKET", 1, "Pickup");
 
         assertTrue(result.isEmpty());
+    }
+
+    @Test
+    void donorDetailUpdateConditionIncludesOwnerId() {
+        Map<String, AttributeValue> updated = item("donation-7");
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(UpdateItemResponse.builder().attributes(updated).build());
+
+        repository.updateDetails(
+                "donation-7", "donor-1", "JACKET", 2, "Pickup").orElseThrow();
+
+        ArgumentCaptor<UpdateItemRequest> requestCaptor =
+                ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(dynamoDbClient).updateItem(requestCaptor.capture());
+        UpdateItemRequest request = requestCaptor.getValue();
+        assertTrue(request.conditionExpression().contains("#donorId = :donorId"));
+        assertEquals("donor-1", request.expressionAttributeValues().get(":donorId").s());
+    }
+
+    @Test
+    void cancellationUsesOwnerStatusAndUnmatchedConditionalWrite() {
+        Map<String, AttributeValue> cancelled = item("donation-1");
+        cancelled.put("status", stringValue("CANCELLED"));
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenReturn(UpdateItemResponse.builder().attributes(cancelled).build());
+
+        assertEquals("CANCELLED",
+                repository.cancelAvailableDonation("donation-1", "donor-1")
+                        .orElseThrow().getStatus());
+
+        ArgumentCaptor<UpdateItemRequest> requestCaptor =
+                ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(dynamoDbClient).updateItem(requestCaptor.capture());
+        UpdateItemRequest request = requestCaptor.getValue();
+        assertTrue(request.conditionExpression().contains("#donorId = :donorId"));
+        assertTrue(request.conditionExpression().contains("#status = :available"));
+        assertTrue(request.conditionExpression().contains(
+                "attribute_not_exists(#beneficiaryRequestId)"));
+    }
+
+    @Test
+    void cancellationReturnsEmptyWhenConditionalWriteFails() {
+        when(dynamoDbClient.updateItem(any(UpdateItemRequest.class)))
+                .thenThrow(ConditionalCheckFailedException.builder().build());
+
+        assertTrue(repository.cancelAvailableDonation("donation-1", "donor-1").isEmpty());
     }
 
     @Test
@@ -329,6 +433,7 @@ class DynamoDBDonationRepositoryTest {
             Instant createdAt) {
         Donation donation = new Donation();
         donation.setDonationId(donationId);
+        donation.setDonorId("donor-1");
         donation.setDonorName("Donor");
         donation.setItemType("BLANKET");
         donation.setQuantity(3);
@@ -342,6 +447,7 @@ class DynamoDBDonationRepositoryTest {
     private static Map<String, AttributeValue> item(String donationId) {
         Map<String, AttributeValue> item = new HashMap<>();
         item.put("donationId", stringValue(donationId));
+        item.put("donorId", stringValue("donor-1"));
         item.put("donorName", stringValue("Donor"));
         item.put("itemType", stringValue("BLANKET"));
         item.put("quantity", numberValue("1"));

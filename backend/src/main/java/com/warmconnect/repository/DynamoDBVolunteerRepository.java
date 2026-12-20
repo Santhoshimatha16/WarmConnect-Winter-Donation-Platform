@@ -3,7 +3,9 @@ package com.warmconnect.repository;
 import com.warmconnect.exception.VolunteerConflictException;
 import com.warmconnect.model.Donation;
 import com.warmconnect.model.DonationStatus;
+import com.warmconnect.model.PickupScheduleStatus;
 import com.warmconnect.model.VolunteerProfile;
+import com.warmconnect.util.LocationTextMatcher;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
@@ -24,10 +26,12 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.StringJoiner;
 
 @Repository
 @Profile("!local")
@@ -173,7 +177,16 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
             String donationId,
             String volunteerId,
             String pickupLocation) {
-        String normalizedArea = normalizeArea(pickupLocation);
+        String matchingArea = findProfile(volunteerId)
+                .map(VolunteerProfile::getServiceAreas)
+                .orElse(List.of())
+                .stream()
+                .filter(area -> LocationTextMatcher.matches(area, pickupLocation))
+                .findFirst()
+                .orElse(null);
+        if (matchingArea == null) {
+            return Optional.empty();
+        }
         Update donationUpdate = Update.builder()
                 .tableName(donationsTableName)
                 .key(Map.of("donationId", stringValue(donationId)))
@@ -208,7 +221,7 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
                 .expressionAttributeValues(Map.of(
                         ":true", boolValue(true),
                         ":one", numberValue(1),
-                        ":area", stringValue(normalizedArea)))
+                        ":area", stringValue(matchingArea)))
                 .build();
         try {
             dynamoDbClient.transactWriteItems(TransactWriteItemsRequest.builder()
@@ -232,6 +245,25 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
             DonationStatus expectedStatus,
             DonationStatus targetStatus,
             boolean clearVolunteerId) {
+        return transitionDonation(
+                donationId,
+                volunteerId,
+                expectedStatus,
+                targetStatus,
+                clearVolunteerId,
+                null,
+                null);
+    }
+
+    @Override
+    public Optional<Donation> transitionDonation(
+            String donationId,
+            String volunteerId,
+            DonationStatus expectedStatus,
+            DonationStatus targetStatus,
+            boolean clearVolunteerId,
+            Instant expectedPickupScheduledAt,
+            PickupScheduleStatus expectedPickupScheduleStatus) {
         if (!expectedStatus.canTransitionTo(targetStatus)
                 || (clearVolunteerId
                 && !(expectedStatus == DonationStatus.ASSIGNED
@@ -250,11 +282,46 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
         values.put(":volunteerId", stringValue(volunteerId));
 
         String updateExpression = "SET #status = :targetStatus";
+        String condition = "attribute_exists(#donationId) "
+                + "AND #status = :expectedStatus AND #volunteerId = :volunteerId";
         if (clearVolunteerId) {
             updateExpression += " REMOVE #volunteerId";
         }
-        String condition = "attribute_exists(#donationId) "
-                + "AND #status = :expectedStatus AND #volunteerId = :volunteerId";
+        boolean activeSchedule = expectedPickupScheduledAt != null
+                && (expectedPickupScheduleStatus == PickupScheduleStatus.SCHEDULED
+                || expectedPickupScheduleStatus == PickupScheduleStatus.IN_PROGRESS);
+        boolean releasesPickupSlots = activeSchedule
+                && (targetStatus == DonationStatus.PICKED_UP
+                || targetStatus == DonationStatus.AVAILABLE
+                || targetStatus == DonationStatus.CANCELLED);
+        if (expectedPickupScheduledAt == null) {
+            names.put("#pickupScheduledAt", "pickupScheduledAt");
+            condition += " AND attribute_not_exists(#pickupScheduledAt)";
+        } else {
+            names.put("#pickupScheduledAt", "pickupScheduledAt");
+            names.put("#pickupScheduleStatus", "pickupScheduleStatus");
+            values.put(":expectedPickupAt", stringValue(expectedPickupScheduledAt.toString()));
+            condition += " AND #pickupScheduledAt = :expectedPickupAt";
+            if (expectedPickupScheduleStatus == null) {
+                condition += " AND attribute_not_exists(#pickupScheduleStatus)";
+            } else {
+                values.put(
+                        ":expectedPickupScheduleStatus",
+                        stringValue(expectedPickupScheduleStatus.name()));
+                condition += " AND #pickupScheduleStatus = :expectedPickupScheduleStatus";
+            }
+        }
+        if (activeSchedule) {
+            names.put("#pickupScheduleStatus", "pickupScheduleStatus");
+            if (targetStatus == DonationStatus.PICKED_UP) {
+                values.put(":completed", stringValue(PickupScheduleStatus.COMPLETED.name()));
+                updateExpression += ", #pickupScheduleStatus = :completed";
+            } else if (targetStatus == DonationStatus.AVAILABLE
+                    || targetStatus == DonationStatus.CANCELLED) {
+                values.put(":cancelled", stringValue(PickupScheduleStatus.CANCELLED.name()));
+                updateExpression += ", #pickupScheduleStatus = :cancelled";
+            }
+        }
         if (targetStatus == DonationStatus.CANCELLED) {
             names.put("#beneficiaryRequestId", "beneficiaryRequestId");
             condition += " AND attribute_not_exists(#beneficiaryRequestId)";
@@ -268,7 +335,7 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
                 .expressionAttributeValues(values)
                 .build();
 
-        if (!releasesCapacity) {
+        if (!releasesCapacity && !releasesPickupSlots) {
             try {
                 dynamoDbClient.updateItem(UpdateItemRequest.builder()
                         .tableName(donationsTableName)
@@ -284,18 +351,190 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
             }
         }
 
+        Map<String, String> profileNames = new HashMap<>();
+        Map<String, AttributeValue> profileValues = new HashMap<>();
+        String profileUpdateExpression = "";
+        String profileCondition = "attribute_exists(#volunteerId)";
+        profileNames.put("#volunteerId", "volunteerId");
+        if (releasesCapacity) {
+            profileNames.put("#activeAssignments", "activeAssignments");
+            profileValues.put(":minusOne", numberValue(-1));
+            profileValues.put(":one", numberValue(1));
+            profileUpdateExpression = "ADD #activeAssignments :minusOne";
+            profileCondition += " AND #activeAssignments >= :one";
+        }
+        if (releasesPickupSlots) {
+            profileNames.put("#pickupScheduleSlots", "pickupScheduleSlots");
+            profileValues.put(
+                    ":pickupSlots",
+                    stringSetValue(pickupSlotTokens(expectedPickupScheduledAt)));
+            profileUpdateExpression += (profileUpdateExpression.isEmpty() ? "" : " ")
+                    + "DELETE #pickupScheduleSlots :pickupSlots";
+        }
         Update profileUpdate = Update.builder()
                 .tableName(volunteerTableName)
                 .key(Map.of("volunteerId", stringValue(volunteerId)))
-                .updateExpression("ADD #activeAssignments :minusOne")
-                .conditionExpression("attribute_exists(#volunteerId) "
-                        + "AND #activeAssignments >= :one")
+                .updateExpression(profileUpdateExpression)
+                .conditionExpression(profileCondition)
+                .expressionAttributeNames(profileNames)
+                .expressionAttributeValues(profileValues)
+                .build();
+        try {
+            dynamoDbClient.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(
+                            TransactWriteItem.builder().update(donationUpdate).build(),
+                            TransactWriteItem.builder().update(profileUpdate).build())
+                    .build());
+            return findDonation(donationId);
+        } catch (TransactionCanceledException exception) {
+            if (isExpectedConflict(exception)) {
+                return Optional.empty();
+            }
+            throw exception;
+        }
+    }
+
+    @Override
+    public Optional<Donation> schedulePickup(
+            String donationId,
+            String volunteerId,
+            Instant scheduledAt,
+            String pickupLocation) {
+        if (scheduledAt == null
+                || scheduledAt.getEpochSecond() % 60 != 0
+                || scheduledAt.getNano() != 0
+                || pickupLocation == null || pickupLocation.isBlank()) {
+            return Optional.empty();
+        }
+        Set<String> pickupSlots = pickupSlotTokens(scheduledAt);
+        Map<String, String> profileNames = new HashMap<>();
+        Map<String, AttributeValue> profileValues = new HashMap<>();
+        profileNames.put("#volunteerId", "volunteerId");
+        profileNames.put("#pickupScheduleSlots", "pickupScheduleSlots");
+        StringJoiner slotConditions = new StringJoiner(" AND ");
+        int index = 0;
+        for (String slot : pickupSlots) {
+            String placeholder = ":slot" + index++;
+            profileValues.put(placeholder, stringValue(slot));
+            slotConditions.add("NOT contains(#pickupScheduleSlots, " + placeholder + ")");
+        }
+        profileValues.put(":pickupSlots", stringSetValue(pickupSlots));
+        Update profileUpdate = Update.builder()
+                .tableName(volunteerTableName)
+                .key(Map.of("volunteerId", stringValue(volunteerId)))
+                .updateExpression("ADD #pickupScheduleSlots :pickupSlots")
+                .conditionExpression("attribute_exists(#volunteerId) AND " + slotConditions)
+                .expressionAttributeNames(profileNames)
+                .expressionAttributeValues(profileValues)
+                .build();
+
+        Map<String, String> donationNames = Map.of(
+                "#donationId", "donationId",
+                "#status", "status",
+                "#volunteerId", "volunteerId",
+                "#pickupLocation", "pickupLocation",
+                "#pickupScheduledAt", "pickupScheduledAt",
+                "#pickupScheduleStatus", "pickupScheduleStatus");
+        Map<String, AttributeValue> donationValues = Map.of(
+                ":assigned", stringValue(DonationStatus.ASSIGNED.name()),
+                ":volunteerId", stringValue(volunteerId),
+                ":pickupLocation", stringValue(pickupLocation),
+                ":scheduledAt", stringValue(scheduledAt.toString()),
+                ":scheduled", stringValue(PickupScheduleStatus.SCHEDULED.name()),
+                ":cancelled", stringValue(PickupScheduleStatus.CANCELLED.name()));
+        Update donationUpdate = Update.builder()
+                .tableName(donationsTableName)
+                .key(Map.of("donationId", stringValue(donationId)))
+                .updateExpression("SET #pickupScheduledAt = :scheduledAt, "
+                        + "#pickupScheduleStatus = :scheduled")
+                .conditionExpression("attribute_exists(#donationId) "
+                        + "AND #status = :assigned AND #volunteerId = :volunteerId "
+                        + "AND #pickupLocation = :pickupLocation "
+                        + "AND (attribute_not_exists(#pickupScheduledAt) "
+                        + "OR #pickupScheduleStatus = :cancelled)")
+                .expressionAttributeNames(donationNames)
+                .expressionAttributeValues(donationValues)
+                .build();
+        try {
+            dynamoDbClient.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(
+                            TransactWriteItem.builder().update(profileUpdate).build(),
+                            TransactWriteItem.builder().update(donationUpdate).build())
+                    .build());
+            return findDonation(donationId);
+        } catch (TransactionCanceledException exception) {
+            if (isExpectedConflict(exception)) {
+                return Optional.empty();
+            }
+            throw exception;
+        }
+    }
+
+    @Override
+    public Optional<Donation> transitionPickupSchedule(
+            String donationId,
+            String volunteerId,
+            Instant scheduledAt,
+            PickupScheduleStatus expectedStatus,
+            PickupScheduleStatus targetStatus) {
+        if (!isValidScheduleTransition(expectedStatus, targetStatus)) {
+            return Optional.empty();
+        }
+        Map<String, String> names = new HashMap<>(Map.of(
+                "#donationId", "donationId",
+                "#status", "status",
+                "#volunteerId", "volunteerId",
+                "#pickupScheduledAt", "pickupScheduledAt",
+                "#pickupScheduleStatus", "pickupScheduleStatus"));
+        Map<String, AttributeValue> values = new HashMap<>(Map.of(
+                ":assigned", stringValue(DonationStatus.ASSIGNED.name()),
+                ":volunteerId", stringValue(volunteerId),
+                ":scheduledAt", stringValue(scheduledAt.toString()),
+                ":expectedScheduleStatus", stringValue(expectedStatus.name()),
+                ":targetScheduleStatus", stringValue(targetStatus.name())));
+        String updateExpression = "SET #pickupScheduleStatus = :targetScheduleStatus";
+        if (targetStatus == PickupScheduleStatus.IN_PROGRESS) {
+            try {
+                dynamoDbClient.updateItem(UpdateItemRequest.builder()
+                        .tableName(donationsTableName)
+                        .key(Map.of("donationId", stringValue(donationId)))
+                        .updateExpression(updateExpression)
+                        .conditionExpression("attribute_exists(#donationId) "
+                                + "AND #status = :assigned AND #volunteerId = :volunteerId "
+                                + "AND #pickupScheduledAt = :scheduledAt "
+                                + "AND #pickupScheduleStatus = :expectedScheduleStatus")
+                        .expressionAttributeNames(names)
+                        .expressionAttributeValues(values)
+                        .build());
+                return findDonation(donationId);
+            } catch (ConditionalCheckFailedException exception) {
+                return Optional.empty();
+            }
+        }
+
+        values.put(":pickedUp", stringValue(DonationStatus.PICKED_UP.name()));
+        Update donationUpdate = Update.builder()
+                .tableName(donationsTableName)
+                .key(Map.of("donationId", stringValue(donationId)))
+                .updateExpression("SET #status = :pickedUp, "
+                        + "#pickupScheduleStatus = :targetScheduleStatus")
+                .conditionExpression("attribute_exists(#donationId) "
+                        + "AND #status = :assigned AND #volunteerId = :volunteerId "
+                        + "AND #pickupScheduledAt = :scheduledAt "
+                        + "AND #pickupScheduleStatus = :expectedScheduleStatus")
+                .expressionAttributeNames(names)
+                .expressionAttributeValues(values)
+                .build();
+        Update profileUpdate = Update.builder()
+                .tableName(volunteerTableName)
+                .key(Map.of("volunteerId", stringValue(volunteerId)))
+                .updateExpression("DELETE #pickupScheduleSlots :pickupSlots")
+                .conditionExpression("attribute_exists(#volunteerId)")
                 .expressionAttributeNames(Map.of(
                         "#volunteerId", "volunteerId",
-                        "#activeAssignments", "activeAssignments"))
+                        "#pickupScheduleSlots", "pickupScheduleSlots"))
                 .expressionAttributeValues(Map.of(
-                        ":minusOne", numberValue(-1),
-                        ":one", numberValue(1)))
+                        ":pickupSlots", stringSetValue(pickupSlotTokens(scheduledAt))))
                 .build();
         try {
             dynamoDbClient.transactWriteItems(TransactWriteItemsRequest.builder()
@@ -329,6 +568,28 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
                             ":volunteerId", stringValue(volunteerId),
                             ":assigned", stringValue(DonationStatus.ASSIGNED.name()),
                             ":pickedUp", stringValue(DonationStatus.PICKED_UP.name())));
+            if (startKey != null && !startKey.isEmpty()) {
+                builder.exclusiveStartKey(startKey);
+            }
+            var response = dynamoDbClient.query(builder.build());
+            response.items().stream().map(this::toDonation).forEach(donations::add);
+            startKey = response.lastEvaluatedKey();
+        } while (startKey != null && !startKey.isEmpty());
+        return donations;
+    }
+
+    @Override
+    public List<Donation> findDonationsByVolunteerId(String volunteerId) {
+        List<Donation> donations = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            QueryRequest.Builder builder = QueryRequest.builder()
+                    .tableName(donationsTableName)
+                    .indexName(volunteerDonationsIndexName)
+                    .keyConditionExpression("#volunteerId = :volunteerId")
+                    .expressionAttributeNames(Map.of("#volunteerId", "volunteerId"))
+                    .expressionAttributeValues(Map.of(
+                            ":volunteerId", stringValue(volunteerId)));
             if (startKey != null && !startKey.isEmpty()) {
                 builder.exclusiveStartKey(startKey);
             }
@@ -404,21 +665,29 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
     private Donation toDonation(Map<String, AttributeValue> item) {
         Donation donation = new Donation();
         donation.setDonationId(readString(item, "donationId"));
+        donation.setDonorId(readString(item, "donorId"));
         donation.setDonorName(readString(item, "donorName"));
         donation.setItemType(readString(item, "itemType"));
         donation.setQuantity(readNumber(item, "quantity"));
         donation.setPickupLocation(readString(item, "pickupLocation"));
         donation.setVolunteerId(readString(item, "volunteerId"));
+        donation.setMatchedRequestId(readString(item, "beneficiaryRequestId"));
+        donation.setImageKey(readString(item, "imageKey"));
         donation.setStatus(readString(item, "status"));
         String createdAt = readString(item, "createdAt");
         donation.setCreatedAt(createdAt == null ? null : Instant.parse(createdAt));
+        String pickupScheduledAt = readString(item, "pickupScheduledAt");
+        donation.setPickupScheduledAt(
+                pickupScheduledAt == null ? null : Instant.parse(pickupScheduledAt));
+        String pickupScheduleStatus = readString(item, "pickupScheduleStatus");
+        donation.setPickupScheduleStatus(pickupScheduleStatus == null
+                ? null
+                : PickupScheduleStatus.valueOf(pickupScheduleStatus));
         return donation;
     }
 
     private static boolean servesArea(VolunteerProfile profile, String pickupLocation) {
-        String area = normalizeArea(pickupLocation);
-        return profile.getServiceAreas().stream()
-                .anyMatch(serviceArea -> normalizeArea(serviceArea).equals(area));
+        return LocationTextMatcher.servesArea(profile.getServiceAreas(), pickupLocation);
     }
 
     private static boolean releasesCapacity(
@@ -429,6 +698,29 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
                 || targetStatus == DonationStatus.CANCELLED)
                 || expectedStatus == DonationStatus.PICKED_UP
                 && targetStatus == DonationStatus.DISTRIBUTED;
+    }
+
+    private static boolean isValidScheduleTransition(
+            PickupScheduleStatus expectedStatus,
+            PickupScheduleStatus targetStatus) {
+        return expectedStatus == PickupScheduleStatus.SCHEDULED
+                        && targetStatus == PickupScheduleStatus.IN_PROGRESS
+                || expectedStatus == PickupScheduleStatus.IN_PROGRESS
+                        && targetStatus == PickupScheduleStatus.COMPLETED;
+    }
+
+    private static Set<String> pickupSlotTokens(Instant scheduledAt) {
+        if (scheduledAt == null
+                || scheduledAt.getEpochSecond() % 60 != 0
+                || scheduledAt.getNano() != 0) {
+            throw new IllegalArgumentException("Pickup schedule must align to a whole minute");
+        }
+        Set<String> slots = new LinkedHashSet<>();
+        long startMinute = scheduledAt.getEpochSecond() / 60;
+        for (int minute = 0; minute < 60; minute++) {
+            slots.add(Long.toString(startMinute + minute));
+        }
+        return slots;
     }
 
     private static boolean isExpectedConflict(TransactionCanceledException exception) {
@@ -470,11 +762,12 @@ public class DynamoDBVolunteerRepository implements VolunteerRepository {
                 .build();
     }
 
+    private static AttributeValue stringSetValue(Set<String> values) {
+        return AttributeValue.builder().ss(values).build();
+    }
+
     private static String availabilityStatus(boolean available) {
         return available ? "AVAILABLE" : "UNAVAILABLE";
     }
 
-    private static String normalizeArea(String value) {
-        return value.trim().toLowerCase(Locale.ROOT);
-    }
 }

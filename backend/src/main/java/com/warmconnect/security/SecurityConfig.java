@@ -40,11 +40,41 @@ public class SecurityConfig {
                         .requestMatchers("/api/admin/**").hasRole(UserRole.ADMIN.name())
                         .requestMatchers("/api/beneficiary/**")
                         .hasRole(UserRole.BENEFICIARY.name())
+                        .requestMatchers("/api/donors/**")
+                        .hasRole(UserRole.DONOR.name())
                         .requestMatchers("/api/volunteers/**")
                         .hasRole(UserRole.VOLUNTEER.name())
+                        .requestMatchers("/api/notifications", "/api/notifications/**")
+                        .hasAnyRole(
+                                UserRole.DONOR.name(),
+                                UserRole.VOLUNTEER.name(),
+                                UserRole.BENEFICIARY.name(),
+                                UserRole.ADMIN.name())
+                        .requestMatchers(HttpMethod.POST, "/api/donations")
+                        .hasRole(UserRole.DONOR.name())
+                        .requestMatchers(HttpMethod.GET, "/api/donations/mine")
+                        .hasRole(UserRole.DONOR.name())
+                        .requestMatchers(HttpMethod.GET, "/api/donations")
+                        .hasRole(UserRole.ADMIN.name())
+                        .requestMatchers(HttpMethod.GET, "/api/donations/*")
+                        .hasAnyRole(UserRole.DONOR.name(), UserRole.ADMIN.name())
+                        .requestMatchers(HttpMethod.PUT, "/api/donations/*")
+                        .hasAnyRole(UserRole.DONOR.name(), UserRole.ADMIN.name())
+                        .requestMatchers(HttpMethod.POST, "/api/donations/*/cancel")
+                        .hasRole(UserRole.DONOR.name())
                         .requestMatchers(HttpMethod.PATCH, "/api/donations/*/status")
                         .hasRole(UserRole.ADMIN.name())
-                        .anyRequest().permitAll())
+                        .requestMatchers(HttpMethod.POST, "/api/donations/*/image")
+                        .hasAnyRole(UserRole.DONOR.name(), UserRole.ADMIN.name())
+                        .requestMatchers(HttpMethod.GET, "/api/donations/*/image")
+                        .hasAnyRole(
+                                UserRole.DONOR.name(),
+                                UserRole.ADMIN.name(),
+                                UserRole.VOLUNTEER.name())
+                        .requestMatchers("/api/donations", "/api/donations/**").denyAll()
+                        .requestMatchers("/error").permitAll()
+                        .requestMatchers("/api/**").denyAll()
+                        .anyRequest().denyAll())
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .oauth2ResourceServer(resourceServer -> resourceServer

@@ -21,7 +21,8 @@ public record BeneficiaryRequestResponse(
         String rejectionReason,
         String matchedDonationId,
         String fulfilledBy,
-        Instant fulfilledAt) {
+        Instant fulfilledAt,
+        boolean imageAvailable) {
 
     public static BeneficiaryRequestResponse from(BeneficiaryRequest request) {
         return new BeneficiaryRequestResponse(
@@ -39,6 +40,7 @@ public record BeneficiaryRequestResponse(
                 request.getRejectionReason(),
                 request.getMatchedDonationId(),
                 request.getFulfilledBy(),
-                request.getFulfilledAt());
+                request.getFulfilledAt(),
+                request.isImageAvailable());
     }
 }

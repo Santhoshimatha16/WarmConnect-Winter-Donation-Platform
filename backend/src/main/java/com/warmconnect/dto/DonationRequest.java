@@ -5,11 +5,9 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
 
 public record DonationRequest(
-
-    @NotBlank(message = "Donor name is required")
-    String donorName,
 
     @NotBlank(message = "Item type is required")
     @Pattern(
@@ -23,6 +21,7 @@ public record DonationRequest(
     int quantity,
 
     @NotBlank(message = "Pickup location is required")
+    @Size(max = 500, message = "Pickup location cannot exceed 500 characters")
     String pickupLocation
 
 ) {

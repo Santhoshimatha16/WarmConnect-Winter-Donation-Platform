@@ -8,12 +8,14 @@ import com.warmconnect.exception.DuplicateEmailException;
 import com.warmconnect.exception.VolunteerConflictException;
 import com.warmconnect.model.Donation;
 import com.warmconnect.model.DonationStatus;
+import com.warmconnect.model.PickupScheduleStatus;
 import com.warmconnect.model.User;
 import com.warmconnect.model.UserRole;
 import com.warmconnect.model.VolunteerProfile;
 import com.warmconnect.repository.DonationRepository;
 import com.warmconnect.repository.UserRepository;
 import com.warmconnect.repository.VolunteerRepository;
+import com.warmconnect.util.LocationTextMatcher;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -80,6 +82,12 @@ public class VolunteerManagementService {
     }
 
     public List<VolunteerProfileResponse> listEligibleVolunteers(String pickupLocation) {
+        if (pickupLocation == null
+                || pickupLocation.length() > 500
+                || LocationTextMatcher.normalize(pickupLocation).isEmpty()) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "A valid pickup location is required");
+        }
         return volunteerRepository.findEligibleProfiles(pickupLocation).stream()
                 .map(VolunteerProfileResponse::from)
                 .toList();
@@ -180,13 +188,18 @@ public class VolunteerManagementService {
         if (!DonationStatus.ASSIGNED.name().equals(donation.getStatus())) {
             throw conflict("Only assigned donations can be marked picked up");
         }
+        if (donation.getPickupScheduleStatus() == PickupScheduleStatus.SCHEDULED) {
+            throw conflict("Start the scheduled pickup before marking it picked up");
+        }
 
         Optional<Donation> updated = volunteerRepository.transitionDonation(
                 donationId,
                 authenticatedUserId,
                 DonationStatus.ASSIGNED,
                 DonationStatus.PICKED_UP,
-                false);
+                false,
+                donation.getPickupScheduledAt(),
+                donation.getPickupScheduleStatus());
         if (updated.isPresent()) {
             return updated;
         }
@@ -233,7 +246,9 @@ public class VolunteerManagementService {
                     donation.getVolunteerId(),
                     current,
                     target,
-                    clearVolunteerId);
+                    clearVolunteerId,
+                    donation.getPickupScheduledAt(),
+                    donation.getPickupScheduleStatus());
             if (updated.isPresent()) {
                 return updated;
             }
@@ -324,30 +339,32 @@ public class VolunteerManagementService {
     }
 
     private static boolean servesArea(VolunteerProfile profile, String pickupLocation) {
-        if (pickupLocation == null || pickupLocation.isBlank()) {
-            return false;
-        }
-        String area = normalizeArea(pickupLocation);
-        return profile.getServiceAreas().stream()
-                .anyMatch(serviceArea -> normalizeArea(serviceArea).equals(area));
+        return LocationTextMatcher.servesArea(profile.getServiceAreas(), pickupLocation);
     }
 
     private static List<String> normalizeAreas(List<String> areas) {
+        if (areas == null || areas.isEmpty() || areas.size() > 50) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Enter between 1 and 50 service areas");
+        }
         LinkedHashSet<String> normalized = new LinkedHashSet<>();
         for (String area : areas) {
-            if (area != null && !area.isBlank()) {
-                normalized.add(normalizeArea(area));
+            if (area == null || area.isBlank() || area.length() > 100) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST, "Each service area must be 1 to 100 characters");
             }
+            String normalizedArea = LocationTextMatcher.normalize(area);
+            if (normalizedArea.isEmpty()) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST, "Each service area must include letters or numbers");
+            }
+            normalized.add(normalizedArea);
         }
         if (normalized.isEmpty()) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST, "At least one service area is required");
         }
         return new ArrayList<>(normalized);
-    }
-
-    private static String normalizeArea(String area) {
-        return area.trim().toLowerCase(Locale.ROOT);
     }
 
     private static String normalizeEmail(String email) {

@@ -4,7 +4,10 @@ import com.warmconnect.dto.DonationRequest;
 import com.warmconnect.dto.DonationStatusRequest;
 import com.warmconnect.model.Donation;
 import com.warmconnect.model.DonationStatus;
+import com.warmconnect.model.User;
+import com.warmconnect.model.UserRole;
 import com.warmconnect.repository.DonationRepository;
+import com.warmconnect.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
@@ -25,41 +28,130 @@ import static org.mockito.Mockito.when;
 class DonationServiceTest {
 
     private DonationRepository repository;
+    private UserRepository userRepository;
     private DonationService service;
 
     @BeforeEach
     void setUp() {
         repository = mock(DonationRepository.class);
-        service = new DonationService(repository);
+        userRepository = mock(UserRepository.class);
+        service = new DonationService(repository, userRepository);
     }
 
     @Test
-    void updateDonationNormalizesEditableFieldsAndDelegatesPartialUpdate() {
+    void registrationUsesAuthenticatedUserProfileAndIgnoresClientIdentity() {
+        User donor = donor("donor-1");
+        when(userRepository.findById("donor-1")).thenReturn(Optional.of(donor));
+        when(repository.save(org.mockito.ArgumentMatchers.any(Donation.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        DonationRequest request = new DonationRequest("jacket", 4, "  Pickup  ");
+
+        Donation result = service.registerDonation("donor-1", request);
+
+        assertEquals("donor-1", result.getDonorId());
+        assertEquals("Profile Donor", result.getDonorName());
+        assertEquals("JACKET", result.getItemType());
+        assertEquals("Pickup", result.getPickupLocation());
+    }
+
+    @Test
+    void registrationRejectsMissingOrNonDonorProfile() {
+        when(userRepository.findById("donor-1")).thenReturn(Optional.empty());
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> service.registerDonation(
+                        "donor-1", new DonationRequest("BLANKET", 1, "Pickup")));
+
+        assertEquals(HttpStatus.FORBIDDEN.value(), exception.getStatusCode().value());
+    }
+
+    @Test
+    void updateDonationNormalizesEditableFieldsAndRequiresOwnerAndAvailableDonation() {
         Donation updated = donation("donation-1", "AVAILABLE", "volunteer-1");
-        DonationRequest request = new DonationRequest(
-                "  Donor  ", "jacket", 4, "  Pickup  ");
+        updated.setDonorId("donor-1");
+        updated.setMatchedRequestId(null);
+        DonationRequest request = new DonationRequest("jacket", 4, "  Pickup  ");
+        when(repository.findById("donation-1")).thenReturn(Optional.of(updated));
         when(repository.updateDetails(
-                "donation-1", "Donor", "JACKET", 4, "Pickup"))
+                "donation-1", "donor-1", "JACKET", 4, "Pickup"))
                 .thenReturn(Optional.of(updated));
 
-        Optional<Donation> result = service.updateDonation("donation-1", request);
+        Optional<Donation> result = service.updateDonation(
+                "donation-1", "donor-1", false, request);
 
         assertEquals(updated, result.orElseThrow());
         verify(repository).updateDetails(
-                "donation-1", "Donor", "JACKET", 4, "Pickup");
+                "donation-1", "donor-1", "JACKET", 4, "Pickup");
     }
 
     @Test
-    void updateDonationReturnsEmptyWhenRepositoryDoesNotFindRecord() {
-        when(repository.updateDetails(
-                "missing", "Donor", "BLANKET", 1, "Pickup"))
-                .thenReturn(Optional.empty());
+    void updateDonationHidesOtherOwnersAndDoesNotWrite() {
+        Donation otherDonor = donation("donation-1", "AVAILABLE", null);
+        otherDonor.setDonorId("another-donor");
+        when(repository.findById("donation-1")).thenReturn(Optional.of(otherDonor));
 
         Optional<Donation> result = service.updateDonation(
-                "missing",
-                new DonationRequest("Donor", "BLANKET", 1, "Pickup"));
+                "donation-1",
+                "donor-1",
+                false,
+                new DonationRequest("BLANKET", 1, "Pickup"));
 
         assertTrue(result.isEmpty());
+        verify(repository, never()).updateDetails(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
+    void updateDonationRejectsEveryNonAvailableOrMatchedDonation() {
+        Donation assigned = donation("donation-1", "ASSIGNED", "volunteer-1");
+        assigned.setDonorId("donor-1");
+        when(repository.findById("donation-1")).thenReturn(Optional.of(assigned));
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> service.updateDonation(
+                        "donation-1", "donor-1", false,
+                        new DonationRequest("BLANKET", 1, "Pickup")));
+
+        assertEquals(HttpStatus.CONFLICT.value(), exception.getStatusCode().value());
+        verify(repository, never()).updateDetails(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyInt(),
+                org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
+    void donorCancellationUsesOwnedConditionalRepositoryOperation() {
+        Donation donation = donation("donation-1", "AVAILABLE", null);
+        donation.setDonorId("donor-1");
+        Donation cancelled = donation("donation-1", "CANCELLED", null);
+        cancelled.setDonorId("donor-1");
+        when(repository.findById("donation-1")).thenReturn(Optional.of(donation));
+        when(repository.cancelAvailableDonation("donation-1", "donor-1"))
+                .thenReturn(Optional.of(cancelled));
+
+        Optional<Donation> result = service.cancelDonation("donation-1", "donor-1");
+
+        assertEquals("CANCELLED", result.orElseThrow().getStatus());
+    }
+
+    @Test
+    void donorCancellationCannotCancelAnotherOwnersDonation() {
+        Donation donation = donation("donation-1", "AVAILABLE", null);
+        donation.setDonorId("another-donor");
+        when(repository.findById("donation-1")).thenReturn(Optional.of(donation));
+
+        assertTrue(service.cancelDonation("donation-1", "donor-1").isEmpty());
+        verify(repository, never()).cancelAvailableDonation(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString());
     }
 
     @Test
@@ -234,5 +326,14 @@ class DonationServiceTest {
         donation.setStatus(status);
         donation.setCreatedAt(Instant.parse("2026-12-19T10:00:00Z"));
         return donation;
+    }
+
+    private static User donor(String id) {
+        User user = new User();
+        user.setUserId(id);
+        user.setFullName("Profile Donor");
+        user.setRole(UserRole.DONOR);
+        user.setEnabled(true);
+        return user;
     }
 }

@@ -100,7 +100,7 @@ Tests use the `local` profile or mocked `DynamoDbClient`; they do not call live 
 
 ## Limitations and Follow-up
 
-- Matching is exact normalized text, not geospatial or partial-address matching.
+- Matching uses normalized whole-phrase service-area containment in pickup-location text; it is not geospatial and does not infer distances or nearby areas.
 - DynamoDB production use requires manual table/GSI creation and reviewed IAM permissions.
 - Existing donations remain publicly readable/writable under the Phase 2 access policy except status PATCH, which is now ADMIN-only. Donor ownership and privacy authorization require a later data-model integration.
 - Volunteer active assignment lists are unpaginated at the API boundary.

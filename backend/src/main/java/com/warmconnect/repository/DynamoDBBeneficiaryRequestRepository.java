@@ -82,6 +82,36 @@ public class DynamoDBBeneficiaryRequestRepository implements BeneficiaryRequestR
     }
 
     @Override
+    public Optional<BeneficiaryRequest> attachImage(
+            String requestId,
+            String expectedBeneficiaryId,
+            String imageKey) {
+        Map<String, String> names = Map.of(
+                "#requestId", "requestId",
+                "#beneficiaryId", "beneficiaryId",
+                "#imageKey", "imageKey");
+        Map<String, AttributeValue> values = Map.of(
+                ":beneficiaryId", stringValue(expectedBeneficiaryId),
+                ":imageKey", stringValue(imageKey));
+        try {
+            UpdateItemResponse response = dynamoDbClient.updateItem(UpdateItemRequest.builder()
+                    .tableName(requestTable)
+                    .key(Map.of("requestId", stringValue(requestId)))
+                    .updateExpression("SET #imageKey = :imageKey")
+                    .conditionExpression(
+                            "attribute_exists(#requestId) AND #beneficiaryId = :beneficiaryId "
+                                    + "AND attribute_not_exists(#imageKey)")
+                    .expressionAttributeNames(names)
+                    .expressionAttributeValues(values)
+                    .returnValues(ReturnValue.ALL_NEW)
+                    .build());
+            return Optional.of(toRequest(response.attributes()));
+        } catch (ConditionalCheckFailedException exception) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
     public List<BeneficiaryRequest> findByBeneficiaryId(String beneficiaryId) {
         List<BeneficiaryRequest> results = new ArrayList<>();
         Map<String, AttributeValue> startKey = null;
@@ -344,7 +374,8 @@ public class DynamoDBBeneficiaryRequestRepository implements BeneficiaryRequestR
     private boolean hasConditionalFailure(TransactionCanceledException exception) {
         return exception.cancellationReasons() != null
                 && exception.cancellationReasons().stream()
-                .anyMatch(reason -> "ConditionalCheckFailed".equals(reason.code()));
+                .anyMatch(reason -> "ConditionalCheckFailed".equals(reason.code())
+                        || "TransactionConflict".equals(reason.code()));
     }
 
     private Map<String, AttributeValue> toItem(BeneficiaryRequest request) {
@@ -364,6 +395,7 @@ public class DynamoDBBeneficiaryRequestRepository implements BeneficiaryRequestR
         addString(item, "matchedDonationId", request.getMatchedDonationId());
         addString(item, "fulfilledBy", request.getFulfilledBy());
         addInstant(item, "fulfilledAt", request.getFulfilledAt());
+        addString(item, "imageKey", request.getImageKey());
         return item;
     }
 
@@ -384,6 +416,7 @@ public class DynamoDBBeneficiaryRequestRepository implements BeneficiaryRequestR
         request.setMatchedDonationId(readString(item, "matchedDonationId"));
         request.setFulfilledBy(readString(item, "fulfilledBy"));
         request.setFulfilledAt(readInstant(item, "fulfilledAt"));
+        request.setImageKey(readString(item, "imageKey"));
         return request;
     }
 

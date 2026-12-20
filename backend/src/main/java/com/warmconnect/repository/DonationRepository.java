@@ -13,14 +13,20 @@ public interface DonationRepository {
 
     Optional<Donation> findById(String donationId);
 
+    Optional<Donation> attachImage(String donationId, String expectedDonorId, String imageKey);
+
+    List<Donation> findByDonorId(String donorId);
+
     List<Donation> findAll();
 
     Optional<Donation> updateDetails(
             String donationId,
-            String donorName,
+            String expectedDonorId,
             String itemType,
             int quantity,
             String pickupLocation);
+
+    Optional<Donation> cancelAvailableDonation(String donationId, String donorId);
 
     Optional<Donation> updateStatus(
             String donationId,

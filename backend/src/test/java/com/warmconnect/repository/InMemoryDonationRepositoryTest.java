@@ -16,20 +16,67 @@ class InMemoryDonationRepositoryTest {
     @Test
     void updateDetailsPreservesNonEditableFields() {
         InMemoryDonationRepository repository = new InMemoryDonationRepository();
-        Donation donation = donation("donation-1", "ASSIGNED", "volunteer-1");
+        Donation donation = donation("donation-1", "AVAILABLE", null);
+        donation.setDonorId("donor-1");
         repository.save(donation);
 
         Donation updated = repository.updateDetails(
-                "donation-1", "New donor", "JACKET", 5, "New pickup").orElseThrow();
+                "donation-1", "donor-1", "JACKET", 5, "New pickup").orElseThrow();
 
-        assertEquals("New donor", updated.getDonorName());
+        assertEquals("Donor", updated.getDonorName());
+        assertEquals("donor-1", updated.getDonorId());
         assertEquals("JACKET", updated.getItemType());
         assertEquals(5, updated.getQuantity());
         assertEquals("New pickup", updated.getPickupLocation());
         assertEquals("donation-1", updated.getDonationId());
-        assertEquals("ASSIGNED", updated.getStatus());
-        assertEquals("volunteer-1", updated.getVolunteerId());
+        assertEquals("AVAILABLE", updated.getStatus());
+        assertNull(updated.getVolunteerId());
         assertEquals(donation.getCreatedAt(), updated.getCreatedAt());
+    }
+
+    @Test
+    void donorQueryExcludesLegacyDonationsAndOtherDonors() {
+        InMemoryDonationRepository repository = new InMemoryDonationRepository();
+        Donation own = donation("own", "AVAILABLE", null);
+        own.setDonorId("donor-1");
+        Donation other = donation("other", "AVAILABLE", null);
+        other.setDonorId("donor-2");
+        repository.save(own);
+        repository.save(other);
+        repository.save(donation("legacy", "AVAILABLE", null));
+
+        assertEquals(
+                java.util.List.of(own),
+                repository.findByDonorId("donor-1"));
+    }
+
+    @Test
+    void conditionalDetailsUpdateRequiresAvailableUnmatchedDonationAndOwner() {
+        InMemoryDonationRepository repository = new InMemoryDonationRepository();
+        Donation assigned = donation("assigned", "ASSIGNED", "volunteer-1");
+        assigned.setDonorId("donor-1");
+        repository.save(assigned);
+        Donation anotherDonor = donation("other-owner", "AVAILABLE", null);
+        anotherDonor.setDonorId("donor-2");
+        repository.save(anotherDonor);
+
+        assertTrue(repository.updateDetails(
+                "assigned", "donor-1", "JACKET", 2, "Location").isEmpty());
+        assertTrue(repository.updateDetails(
+                "other-owner", "donor-1", "JACKET", 2, "Location").isEmpty());
+    }
+
+    @Test
+    void cancellationRequiresMatchingOwnerAvailableAndUnmatchedDonation() {
+        InMemoryDonationRepository repository = new InMemoryDonationRepository();
+        Donation donation = donation("donation-1", "AVAILABLE", null);
+        donation.setDonorId("donor-1");
+        repository.save(donation);
+
+        assertTrue(repository.cancelAvailableDonation("donation-1", "donor-2").isEmpty());
+        assertEquals("CANCELLED", repository.cancelAvailableDonation(
+                "donation-1", "donor-1").orElseThrow().getStatus());
+        assertTrue(repository.cancelAvailableDonation("donation-1", "donor-1").isEmpty());
     }
 
     @Test
@@ -75,7 +122,7 @@ class InMemoryDonationRepositoryTest {
                 null,
                 false).isEmpty());
         assertTrue(repository.updateDetails(
-                "missing", "Donor", "BLANKET", 1, "Pickup").isEmpty());
+                "missing", null, "BLANKET", 1, "Pickup").isEmpty());
         assertFalse(repository.findById("donation-1").isEmpty());
     }
 

@@ -6,6 +6,9 @@ import com.warmconnect.dto.DonationStatusRequest;
 import com.warmconnect.model.Donation;
 import com.warmconnect.model.DonationStatus;
 import com.warmconnect.repository.DonationRepository;
+import com.warmconnect.model.User;
+import com.warmconnect.model.UserRole;
+import com.warmconnect.repository.UserRepository;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -21,18 +24,27 @@ import java.util.UUID;
 public class DonationService {
 
     private final DonationRepository donationRepository;
+    private final UserRepository userRepository;
 
-    public DonationService(DonationRepository donationRepository) {
+    public DonationService(
+            DonationRepository donationRepository,
+            UserRepository userRepository) {
         this.donationRepository = donationRepository;
+        this.userRepository = userRepository;
     }
 
-    public Donation registerDonation(DonationRequest request) {
+    public Donation registerDonation(String donorId, DonationRequest request) {
+        User donor = userRepository.findById(donorId)
+                .filter(user -> user.isEnabled() && user.getRole() == UserRole.DONOR)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.FORBIDDEN, "Enabled donor account is required"));
 
         Donation donation = new Donation();
 
         donation.setDonationId(UUID.randomUUID().toString());
-        donation.setDonorName(request.donorName().trim());
-        donation.setItemType(request.itemType().toUpperCase());
+        donation.setDonorId(donor.getUserId());
+        donation.setDonorName(donor.getFullName());
+        donation.setItemType(request.itemType().toUpperCase(Locale.ROOT));
         donation.setQuantity(request.quantity());
         donation.setPickupLocation(request.pickupLocation().trim());
 
@@ -47,25 +59,72 @@ public class DonationService {
         return donationRepository.findAll();
     }
 
+    public List<Donation> getDonationsForDonor(String donorId) {
+        return donationRepository.findByDonorId(donorId);
+    }
+
     public Optional<Donation> getDonationById(String donationId) {
         return donationRepository.findById(donationId);
     }
 
+    public Optional<Donation> getDonationByIdForUser(
+            String donationId,
+            String userId,
+            boolean admin) {
+        return donationRepository.findById(donationId)
+                .filter(donation -> admin || userId.equals(donation.getDonorId()));
+    }
+
     public Optional<Donation> updateDonation(
             String donationId,
+            String userId,
+            boolean admin,
             DonationRequest request) {
+        Optional<Donation> existing = donationRepository.findById(donationId);
+        if (existing.isEmpty()) {
+            return Optional.empty();
+        }
+        Donation donation = existing.orElseThrow();
+        if (!admin && !userId.equals(donation.getDonorId())) {
+            return Optional.empty();
+        }
+        if (!DonationStatus.AVAILABLE.name().equals(donation.getStatus())
+                || donation.getMatchedRequestId() != null) {
+            throw conflict("Only unmatched available donations can be edited");
+        }
+
         Optional<Donation> updated = donationRepository.updateDetails(
                 donationId,
-                request.donorName().trim(),
+                admin ? null : userId,
                 request.itemType().toUpperCase(Locale.ROOT),
                 request.quantity(),
                 request.pickupLocation().trim());
         if (updated.isPresent() || donationRepository.findById(donationId).isEmpty()) {
             return updated;
         }
-        throw new ResponseStatusException(
-                HttpStatus.CONFLICT,
-                "Matched donation details cannot be changed");
+        throw conflict("Donation changed while the update was in progress");
+    }
+
+    public Optional<Donation> cancelDonation(String donationId, String donorId) {
+        Optional<Donation> existing = donationRepository.findById(donationId);
+        if (existing.isEmpty()) {
+            return Optional.empty();
+        }
+        Donation donation = existing.orElseThrow();
+        if (!donorId.equals(donation.getDonorId())) {
+            return Optional.empty();
+        }
+        if (!DonationStatus.AVAILABLE.name().equals(donation.getStatus())
+                || donation.getMatchedRequestId() != null) {
+            throw conflict("Only unmatched available donations can be cancelled");
+        }
+
+        Optional<Donation> cancelled =
+                donationRepository.cancelAvailableDonation(donationId, donorId);
+        if (cancelled.isPresent() || donationRepository.findById(donationId).isEmpty()) {
+            return cancelled;
+        }
+        throw conflict("Donation changed while cancellation was in progress");
     }
 
     public Optional<Donation> updateDonationStatus(
@@ -124,6 +183,10 @@ public class DonationService {
                     HttpStatus.BAD_REQUEST,
                     "A nonblank volunteerId is required only when assigning a donation");
         }
+    }
+
+    private static ResponseStatusException conflict(String message) {
+        return new ResponseStatusException(HttpStatus.CONFLICT, message);
     }
 
     private DonationStatus parseStatus(String status) {

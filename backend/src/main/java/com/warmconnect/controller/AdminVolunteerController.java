@@ -6,11 +6,10 @@ import com.warmconnect.dto.VolunteerProfileRequest;
 import com.warmconnect.dto.VolunteerProfileResponse;
 import com.warmconnect.dto.VolunteerProvisionRequest;
 import com.warmconnect.service.VolunteerManagementService;
+import com.warmconnect.service.NotificationService;
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotBlank;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -23,14 +22,17 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 @RestController
-@Validated
 @RequestMapping("/api/admin")
 public class AdminVolunteerController {
 
     private final VolunteerManagementService volunteerService;
+    private final NotificationService notificationService;
 
-    public AdminVolunteerController(VolunteerManagementService volunteerService) {
+    public AdminVolunteerController(
+            VolunteerManagementService volunteerService,
+            NotificationService notificationService) {
         this.volunteerService = volunteerService;
+        this.notificationService = notificationService;
     }
 
     @PostMapping("/volunteers")
@@ -47,7 +49,7 @@ public class AdminVolunteerController {
 
     @GetMapping("/volunteers/eligible")
     public ResponseEntity<List<VolunteerProfileResponse>> listEligibleVolunteers(
-            @RequestParam @NotBlank String pickupLocation) {
+            @RequestParam String pickupLocation) {
         return ResponseEntity.ok(
                 volunteerService.listEligibleVolunteers(pickupLocation));
     }
@@ -66,7 +68,10 @@ public class AdminVolunteerController {
             @PathVariable String donationId,
             @Valid @RequestBody VolunteerAssignmentRequest request) {
         return volunteerService.assignDonation(donationId, request.volunteerId())
-                .map(VolunteerDonationResponse::from)
+                .map(donation -> {
+                    notificationService.volunteerAssigned(donation);
+                    return VolunteerDonationResponse.from(donation);
+                })
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }

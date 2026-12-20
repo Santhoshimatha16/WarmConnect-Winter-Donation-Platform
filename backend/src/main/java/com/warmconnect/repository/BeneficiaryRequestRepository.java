@@ -13,6 +13,11 @@ public interface BeneficiaryRequestRepository {
 
     Optional<BeneficiaryRequest> findById(String requestId);
 
+    Optional<BeneficiaryRequest> attachImage(
+            String requestId,
+            String expectedBeneficiaryId,
+            String imageKey);
+
     List<BeneficiaryRequest> findByBeneficiaryId(String beneficiaryId);
 
     List<BeneficiaryRequest> findAll(BeneficiaryRequestStatus status);

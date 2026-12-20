@@ -43,6 +43,21 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
     }
 
     @Override
+    public synchronized Optional<BeneficiaryRequest> attachImage(
+            String requestId,
+            String expectedBeneficiaryId,
+            String imageKey) {
+        BeneficiaryRequest request = requests.get(requestId);
+        if (request == null
+                || !expectedBeneficiaryId.equals(request.getBeneficiaryId())
+                || request.getImageKey() != null) {
+            return Optional.empty();
+        }
+        request.setImageKey(imageKey);
+        return Optional.of(copy(request));
+    }
+
+    @Override
     public synchronized List<BeneficiaryRequest> findByBeneficiaryId(String beneficiaryId) {
         return requests.values().stream()
                 .filter(request -> beneficiaryId.equals(request.getBeneficiaryId()))
@@ -173,6 +188,7 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
         copy.setMatchedDonationId(source.getMatchedDonationId());
         copy.setFulfilledBy(source.getFulfilledBy());
         copy.setFulfilledAt(source.getFulfilledAt());
+        copy.setImageKey(source.getImageKey());
         return copy;
     }
 }

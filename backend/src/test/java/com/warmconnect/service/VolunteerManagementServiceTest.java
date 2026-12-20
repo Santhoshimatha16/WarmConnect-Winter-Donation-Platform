@@ -86,6 +86,21 @@ class VolunteerManagementServiceTest {
     }
 
     @Test
+    void profileCreationRejectsServiceAreasWithoutLocationText() {
+        when(userRepository.findById("volunteer-1"))
+                .thenReturn(Optional.of(volunteerUser("volunteer-1")));
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> service.createOwnProfile(
+                        "volunteer-1",
+                        new VolunteerProfileRequest(true, List.of("!!!"), 2)));
+
+        assertEquals(400, exception.getStatusCode().value());
+        verify(volunteerRepository, never()).createProfile(any(VolunteerProfile.class));
+    }
+
+    @Test
     void assignmentPersistsActualVolunteerUserId() {
         Donation available = donation("donation-1", "AVAILABLE", null, "North");
         Donation assigned = donation("donation-1", "ASSIGNED", "volunteer-1", "North");
@@ -103,6 +118,39 @@ class VolunteerManagementServiceTest {
 
         assertEquals("volunteer-1", result.getVolunteerId());
         verify(volunteerRepository).assignDonation("donation-1", "volunteer-1", "North");
+    }
+
+    @Test
+    void assignmentAcceptsNormalizedServiceAreaWithinPickupLocationText() {
+        String pickupLocation = "42 Main Street, NORTH-SHORE";
+        Donation available = donation("donation-1", "AVAILABLE", null, pickupLocation);
+        Donation assigned = donation("donation-1", "ASSIGNED", "volunteer-1", pickupLocation);
+        when(donationRepository.findById("donation-1")).thenReturn(Optional.of(available));
+        when(userRepository.findById("volunteer-1"))
+                .thenReturn(Optional.of(volunteerUser("volunteer-1")));
+        when(volunteerRepository.findProfile("volunteer-1"))
+                .thenReturn(Optional.of(profile(
+                        "volunteer-1", true, List.of("North Shore"), 2, 0)));
+        when(volunteerRepository.assignDonation(
+                "donation-1", "volunteer-1", pickupLocation))
+                .thenReturn(Optional.of(assigned));
+
+        Donation result = service.assignDonation("donation-1", "volunteer-1")
+                .orElseThrow();
+
+        assertEquals("ASSIGNED", result.getStatus());
+        verify(volunteerRepository).assignDonation(
+                "donation-1", "volunteer-1", pickupLocation);
+    }
+
+    @Test
+    void eligibleVolunteerDiscoveryRejectsNonLocationText() {
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> service.listEligibleVolunteers("..."));
+
+        assertEquals(400, exception.getStatusCode().value());
+        verify(volunteerRepository, never()).findEligibleProfiles(any());
     }
 
     @Test
@@ -182,7 +230,9 @@ class VolunteerManagementServiceTest {
                 "volunteer-1",
                 DonationStatus.ASSIGNED,
                 DonationStatus.PICKED_UP,
-                false))
+                false,
+                null,
+                null))
                 .thenReturn(Optional.of(pickedUp));
 
         Donation result = service.markOwnDonationPickedUp(
