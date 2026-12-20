@@ -2,7 +2,7 @@
 
 WarmConnect is a full-stack community coordination platform that connects winter clothing donors, volunteers, beneficiaries, and administrators through a secure, role-based workflow.
 
-> **Status:** Phases 0–8 (foundation, data persistence, authentication/RBAC, volunteer management, beneficiary requests, React dashboards, pickup scheduling, location discovery, private S3 image uploads, in-app notifications, statistics, and final security/quality hardening) are complete in code and verified locally. **Cloud deployment has not been performed.**
+
 
 ## Problem Statement
 
