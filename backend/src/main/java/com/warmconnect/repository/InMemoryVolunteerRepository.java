@@ -6,6 +6,7 @@ import com.warmconnect.model.DonationStatus;
 import com.warmconnect.model.PickupScheduleStatus;
 import com.warmconnect.model.VolunteerProfile;
 import com.warmconnect.util.LocationTextMatcher;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
@@ -20,21 +21,48 @@ import java.util.concurrent.ConcurrentHashMap;
 @Profile("local")
 public class InMemoryVolunteerRepository implements VolunteerRepository {
 
+    private static final String RECORD_TYPE = "volunteer-profile";
     private final DonationRepository donationRepository;
     private final ConcurrentHashMap<String, VolunteerProfile> profiles =
             new ConcurrentHashMap<>();
+    private final LocalPersistenceStore persistenceStore;
 
     public InMemoryVolunteerRepository(DonationRepository donationRepository) {
+        this(donationRepository, null);
+    }
+
+    @Autowired
+    public InMemoryVolunteerRepository(
+            DonationRepository donationRepository,
+            LocalPersistenceStore persistenceStore) {
         this.donationRepository = donationRepository;
+        this.persistenceStore = persistenceStore;
+        if (persistenceStore != null) {
+            persistenceStore.loadAll(RECORD_TYPE, VolunteerProfile.class)
+                    .forEach(profile -> {
+                        int activeAssignments = (int) donationRepository.findAll().stream()
+                                .filter(donation -> profile.getVolunteerId()
+                                        .equals(donation.getVolunteerId()))
+                                .filter(donation ->
+                                        DonationStatus.ASSIGNED.name().equals(
+                                                donation.getStatus())
+                                                || DonationStatus.PICKED_UP.name().equals(
+                                                        donation.getStatus()))
+                                .count();
+                        profile.setActiveAssignments(activeAssignments);
+                        profiles.put(profile.getVolunteerId(), profile);
+                        persist(profile);
+                    });
+        }
     }
 
     @Override
     public synchronized VolunteerProfile createProfile(VolunteerProfile profile) {
-        VolunteerProfile existing = profiles.putIfAbsent(
-                profile.getVolunteerId(), copy(profile));
-        if (existing != null) {
+        if (profiles.containsKey(profile.getVolunteerId())) {
             throw new VolunteerConflictException("Volunteer profile already exists");
         }
+        persist(profile);
+        profiles.put(profile.getVolunteerId(), copy(profile));
         return copy(profile);
     }
 
@@ -60,6 +88,7 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
         current.setAvailable(available);
         current.setServiceAreas(serviceAreas);
         current.setMaxActiveAssignments(maxActiveAssignments);
+        persist(current);
         return Optional.of(copy(current));
     }
 
@@ -102,6 +131,9 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
                 false);
         donation.ifPresent(ignored ->
                 profile.setActiveAssignments(profile.getActiveAssignments() + 1));
+        if (donation.isPresent()) {
+            persist(profile);
+        }
         return donation;
     }
 
@@ -168,9 +200,11 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
                     targetStatus == DonationStatus.PICKED_UP
                             ? PickupScheduleStatus.COMPLETED
                             : PickupScheduleStatus.CANCELLED);
+            donationRepository.save(updated.get());
         }
         if (updated.isPresent() && releasesCapacity) {
             profile.setActiveAssignments(profile.getActiveAssignments() - 1);
+            persist(profile);
         }
         return updated;
     }
@@ -206,6 +240,7 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
 
         donation.setPickupScheduledAt(scheduledAt);
         donation.setPickupScheduleStatus(PickupScheduleStatus.SCHEDULED);
+        donationRepository.save(donation);
         return Optional.of(donation);
     }
 
@@ -231,6 +266,7 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
 
         if (targetStatus == PickupScheduleStatus.IN_PROGRESS) {
             donation.setPickupScheduleStatus(targetStatus);
+            donationRepository.save(donation);
             return Optional.of(donation);
         }
 
@@ -242,6 +278,7 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
                 false);
         pickedUp.ifPresent(updated ->
                 updated.setPickupScheduleStatus(PickupScheduleStatus.COMPLETED));
+        pickedUp.ifPresent(donationRepository::save);
         return pickedUp;
     }
 
@@ -315,4 +352,9 @@ public class InMemoryVolunteerRepository implements VolunteerRepository {
         return copy;
     }
 
+    private void persist(VolunteerProfile profile) {
+        if (persistenceStore != null) {
+            persistenceStore.save(RECORD_TYPE, profile.getVolunteerId(), profile);
+        }
+    }
 }

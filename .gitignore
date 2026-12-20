@@ -19,6 +19,8 @@ Thumbs.db
 *.key
 aws-credentials*.csv
 application-local.properties
+!backend/src/main/resources/application-local.properties
+backend/data/
 
 # Local editor configuration
 .vscode/

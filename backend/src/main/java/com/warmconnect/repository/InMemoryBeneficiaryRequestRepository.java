@@ -4,6 +4,7 @@ import com.warmconnect.exception.BeneficiaryRequestConflictException;
 import com.warmconnect.model.BeneficiaryRequest;
 import com.warmconnect.model.BeneficiaryRequestStatus;
 import com.warmconnect.model.Donation;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
@@ -18,22 +19,37 @@ import java.util.concurrent.ConcurrentHashMap;
 @Profile("local")
 public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestRepository {
 
+    private static final String RECORD_TYPE = "beneficiary-request";
     private final DonationRepository donationRepository;
     private final ConcurrentHashMap<String, BeneficiaryRequest> requests =
             new ConcurrentHashMap<>();
+    private final LocalPersistenceStore persistenceStore;
 
     public InMemoryBeneficiaryRequestRepository(DonationRepository donationRepository) {
+        this(donationRepository, null);
+    }
+
+    @Autowired
+    public InMemoryBeneficiaryRequestRepository(
+            DonationRepository donationRepository,
+            LocalPersistenceStore persistenceStore) {
         this.donationRepository = donationRepository;
+        this.persistenceStore = persistenceStore;
+        if (persistenceStore != null) {
+            persistenceStore.loadAll(RECORD_TYPE, BeneficiaryRequest.class)
+                    .forEach(request -> requests.put(
+                            request.getRequestId(), request));
+        }
     }
 
     @Override
     public synchronized BeneficiaryRequest save(BeneficiaryRequest request) {
-        BeneficiaryRequest existing = requests.putIfAbsent(
-                request.getRequestId(), copy(request));
-        if (existing != null) {
+        if (requests.containsKey(request.getRequestId())) {
             throw new BeneficiaryRequestConflictException(
                     "Beneficiary request already exists");
         }
+        persist(request);
+        requests.put(request.getRequestId(), copy(request));
         return copy(request);
     }
 
@@ -54,6 +70,7 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
             return Optional.empty();
         }
         request.setImageKey(imageKey);
+        persist(request);
         return Optional.of(copy(request));
     }
 
@@ -88,6 +105,7 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
         request.setReviewedBy(reviewerId);
         request.setReviewedAt(reviewedAt);
         request.setUpdatedAt(reviewedAt);
+        persist(request);
         return Optional.of(copy(request));
     }
 
@@ -106,6 +124,7 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
         request.setReviewedAt(reviewedAt);
         request.setRejectionReason(reason);
         request.setUpdatedAt(reviewedAt);
+        persist(request);
         return Optional.of(copy(request));
     }
 
@@ -124,6 +143,7 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
         }
         request.setStatus(BeneficiaryRequestStatus.CANCELLED);
         request.setUpdatedAt(updatedAt);
+        persist(request);
         return Optional.of(copy(request));
     }
 
@@ -149,6 +169,7 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
         }
         request.setMatchedDonationId(donationId);
         request.setUpdatedAt(updatedAt);
+        persist(request);
         return Optional.of(copy(request));
     }
 
@@ -168,7 +189,14 @@ public class InMemoryBeneficiaryRequestRepository implements BeneficiaryRequestR
         request.setFulfilledBy(fulfilledBy);
         request.setFulfilledAt(fulfilledAt);
         request.setUpdatedAt(fulfilledAt);
+        persist(request);
         return Optional.of(copy(request));
+    }
+
+    private void persist(BeneficiaryRequest request) {
+        if (persistenceStore != null) {
+            persistenceStore.save(RECORD_TYPE, request.getRequestId(), request);
+        }
     }
 
     private BeneficiaryRequest copy(BeneficiaryRequest source) {

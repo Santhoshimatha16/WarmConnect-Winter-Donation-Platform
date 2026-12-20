@@ -13,7 +13,7 @@ Coordinating seasonal winter donations (blankets, jackets, sweaters) across info
 - Provide dedicated, role-scoped workflows for **Donors**, **Volunteers**, **Beneficiaries**, and **Administrators**.
 - Prevent race conditions and inconsistent state across donation assignments, capacity limits, pickup time slots, and donation-to-request matching.
 - Protect user privacy and uploaded images using stateless JWT authentication, ownership checks, BCrypt password hashing, and private S3 storage served through authenticated API endpoints.
-- Support local zero-cost development and automated testing via an in-memory `local` Spring profile without requiring live AWS resources.
+- Support local development and automated testing via a persistent file-based H2 `local` Spring profile without requiring live AWS resources.
 
 ## Main Features
 
@@ -49,11 +49,11 @@ Coordinating seasonal winter donations (blankets, jackets, sweaters) across info
 | AWS SDK | AWS SDK for Java 2.x (`dynamodb`, `s3`, `auth`, `url-connection-client`) | `2.31.54` |
 | Persistence (default) | Amazon DynamoDB | Managed AWS service |
 | Image Storage (default) | Amazon S3 (private, SSE-S3 `AES256`) | Managed AWS service |
-| Persistence (`local` profile) | In-memory `ConcurrentHashMap` repositories & image store | Process-local |
+| Persistence (`local` profile) | H2 file database for platform records; local filesystem for uploaded image bytes | Persistent across backend restarts |
 
 ## Architecture Overview
 
-WarmConnect uses a layered single-backend architecture: a React SPA communicates over HTTP/JSON and multipart form uploads with a Spring Boot REST API protected by a stateless JWT Resource Server (`SecurityConfig`). Controllers delegate to domain services and repository/storage interfaces, which bind to DynamoDB and S3 by default or in-memory implementations under the `local` profile. Unmapped routes fail closed.
+WarmConnect uses a layered single-backend architecture: a React SPA communicates over HTTP/JSON and multipart form uploads with a Spring Boot REST API protected by a stateless JWT Resource Server (`SecurityConfig`). Controllers delegate to domain services and repository/storage interfaces, which bind to DynamoDB and S3 by default or persistent H2/local file implementations under the `local` profile. Unmapped routes fail closed.
 
 See [docs/architecture/architecture.md](docs/architecture/architecture.md) for the full Mermaid architecture diagram, component inventory, and design decisions.
 
@@ -61,8 +61,8 @@ See [docs/architecture/architecture.md](docs/architecture/architecture.md) for t
 
 | Service | Purpose | Local Development Alternative |
 |---|---|---|
-| **Amazon DynamoDB** | Primary persistence across 5 tables (`WarmConnectDonations`, `WarmConnectUsers`, `WarmConnectVolunteers`, `WarmConnectBeneficiaryRequests`, `WarmConnectNotifications`) with conditional updates and `TransactWriteItems` for atomic invariants. | In-memory `ConcurrentHashMap` repositories (`local` profile) |
-| **Amazon S3** | Private object storage for optional donation and beneficiary-request images (`donations/<uuid>.<ext>`, `beneficiary-requests/<uuid>.<ext>`) with SSE-S3 (`AES256`) encryption; never exposed publicly or via presigned URLs. | `InMemoryImageStorageService` (`local` profile) |
+| **Amazon DynamoDB** | Primary persistence across 5 tables (`WarmConnectDonations`, `WarmConnectUsers`, `WarmConnectVolunteers`, `WarmConnectBeneficiaryRequests`, `WarmConnectNotifications`) with conditional updates and `TransactWriteItems` for atomic invariants. | H2 file database (`backend/data/warmconnect.mv.db`) |
+| **Amazon S3** | Private object storage for optional donation and beneficiary-request images (`donations/<uuid>.<ext>`, `beneficiary-requests/<uuid>.<ext>`) with SSE-S3 (`AES256`) encryption; never exposed publicly or via presigned URLs. | Local files in `backend/data/warmconnect-images` (`local` profile) |
 | **IAM / DefaultCredentialsProvider** | Runtime authentication from backend to DynamoDB and S3 using least-privilege execution roles or short-lived credentials (no static keys in source or browser). | Not required when running with `local` profile |
 
 ## Project Folder Structure
@@ -154,7 +154,7 @@ Vite proxies `/api` requests to `http://localhost:8080`. Open `http://localhost:
 | `JWT_SECRET` | _(empty — fails fast)_ | Always | Base64-encoded key for at least 32 random bytes (HS256 signing). Never commit. |
 | `JWT_ISSUER` | `https://warmconnect.example` | Recommended | Expected JWT `iss` claim. |
 | `JWT_ACCESS_TOKEN_TTL` | `15m` | No | Access token lifetime. |
-| `SPRING_PROFILES_ACTIVE` | _(default)_ | Local dev | Set to `local` for in-memory repositories and image storage. |
+| `SPRING_PROFILES_ACTIVE` | _(default)_ | Local dev | Set to `local` for persistent H2 repositories and local image storage. |
 | `AWS_REGION` | `ap-south-1` | Default profile | AWS region for DynamoDB and S3 clients. |
 | `AWS_S3_BUCKET_NAME` | _(empty — returns `503`)_ | Default profile | Private S3 bucket for image uploads. |
 | `AWS_DYNAMODB_USERS_TABLE` | `WarmConnectUsers` | Default profile | Users table name. |

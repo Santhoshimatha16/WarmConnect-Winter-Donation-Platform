@@ -3,6 +3,7 @@ package com.warmconnect.repository;
 import com.warmconnect.exception.DuplicateEmailException;
 import com.warmconnect.model.User;
 import com.warmconnect.model.UserRole;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
@@ -15,8 +16,26 @@ import java.util.concurrent.ConcurrentHashMap;
 @Profile("local")
 public class InMemoryUserRepository implements UserRepository {
 
+    private static final String RECORD_TYPE = "user";
     private final ConcurrentHashMap<String, User> usersById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, User> usersByEmail = new ConcurrentHashMap<>();
+    private final LocalPersistenceStore persistenceStore;
+
+    public InMemoryUserRepository() {
+        this(null);
+    }
+
+    @Autowired
+    public InMemoryUserRepository(LocalPersistenceStore persistenceStore) {
+        this.persistenceStore = persistenceStore;
+        if (persistenceStore != null) {
+            persistenceStore.loadAll(RECORD_TYPE, User.class)
+                    .forEach(user -> {
+                        usersById.put(user.getUserId(), user);
+                        usersByEmail.put(normalizeEmail(user.getEmail()), user);
+                    });
+        }
+    }
 
     @Override
     public synchronized User save(User user) {
@@ -29,6 +48,7 @@ public class InMemoryUserRepository implements UserRepository {
         }
 
         user.setEmail(normalizedEmail);
+        persist(user);
         usersById.put(user.getUserId(), user);
         usersByEmail.put(normalizedEmail, user);
         return user;
@@ -58,5 +78,11 @@ public class InMemoryUserRepository implements UserRepository {
 
     private static String normalizeEmail(String email) {
         return email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private void persist(User user) {
+        if (persistenceStore != null) {
+            persistenceStore.save(RECORD_TYPE, user.getUserId(), user);
+        }
     }
 }

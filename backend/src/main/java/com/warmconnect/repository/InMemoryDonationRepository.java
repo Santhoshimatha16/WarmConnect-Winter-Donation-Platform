@@ -2,6 +2,7 @@ package com.warmconnect.repository;
 
 import com.warmconnect.model.Donation;
 import com.warmconnect.model.DonationStatus;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
@@ -16,11 +17,28 @@ import java.util.concurrent.atomic.AtomicReference;
 @Profile("local")
 public class InMemoryDonationRepository implements DonationRepository {
 
+    private static final String RECORD_TYPE = "donation";
     private final ConcurrentHashMap<String, Donation> donations =
             new ConcurrentHashMap<>();
+    private final LocalPersistenceStore persistenceStore;
+
+    public InMemoryDonationRepository() {
+        this(null);
+    }
+
+    @Autowired
+    public InMemoryDonationRepository(LocalPersistenceStore persistenceStore) {
+        this.persistenceStore = persistenceStore;
+        if (persistenceStore != null) {
+            persistenceStore.loadAll(RECORD_TYPE, Donation.class)
+                    .forEach(donation -> donations.put(
+                            donation.getDonationId(), donation));
+        }
+    }
 
     @Override
     public Donation save(Donation donation) {
+        persist(donation);
         donations.put(donation.getDonationId(), donation);
         return donation;
     }
@@ -45,6 +63,7 @@ public class InMemoryDonationRepository implements DonationRepository {
             }
             return donation;
         });
+        persist(updated.get());
         return Optional.ofNullable(updated.get());
     }
 
@@ -80,6 +99,7 @@ public class InMemoryDonationRepository implements DonationRepository {
             }
             return donation;
         });
+        persist(updated.get());
         return Optional.ofNullable(updated.get());
     }
 
@@ -95,6 +115,7 @@ public class InMemoryDonationRepository implements DonationRepository {
             }
             return donation;
         });
+        persist(cancelled.get());
         return Optional.ofNullable(cancelled.get());
     }
 
@@ -124,6 +145,7 @@ public class InMemoryDonationRepository implements DonationRepository {
             }
             return donation;
         });
+        persist(updated.get());
         return Optional.ofNullable(updated.get());
     }
 
@@ -159,6 +181,13 @@ public class InMemoryDonationRepository implements DonationRepository {
             }
             return donation;
         });
+        persist(reserved.get());
         return Optional.ofNullable(reserved.get());
+    }
+
+    private void persist(Donation donation) {
+        if (persistenceStore != null && donation != null) {
+            persistenceStore.save(RECORD_TYPE, donation.getDonationId(), donation);
+        }
     }
 }

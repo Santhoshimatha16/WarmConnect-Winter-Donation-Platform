@@ -1,6 +1,7 @@
 package com.warmconnect.repository;
 
 import com.warmconnect.model.Notification;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
@@ -14,14 +15,36 @@ import java.util.concurrent.ConcurrentHashMap;
 @Profile("local")
 public class InMemoryNotificationRepository implements NotificationRepository {
 
+    private static final String RECORD_TYPE = "notification";
     private final ConcurrentHashMap<String, Notification> notifications =
             new ConcurrentHashMap<>();
+    private final LocalPersistenceStore persistenceStore;
+
+    public InMemoryNotificationRepository() {
+        this(null);
+    }
+
+    @Autowired
+    public InMemoryNotificationRepository(LocalPersistenceStore persistenceStore) {
+        this.persistenceStore = persistenceStore;
+        if (persistenceStore != null) {
+            persistenceStore.loadAll(RECORD_TYPE, Notification.class)
+                    .forEach(notification -> notifications.put(
+                            key(notification.getRecipientId(),
+                                    notification.getNotificationId()),
+                            notification));
+        }
+    }
 
     @Override
     public boolean createIfAbsent(Notification notification) {
-        return notifications.putIfAbsent(key(
+        boolean created = notifications.putIfAbsent(key(
                 notification.getRecipientId(),
                 notification.getNotificationId()), copy(notification)) == null;
+        if (created) {
+            persist(notification);
+        }
+        return created;
     }
 
     @Override
@@ -55,6 +78,9 @@ public class InMemoryNotificationRepository implements NotificationRepository {
             }
             return current;
         });
+        if (marked[0] != null) {
+            persist(marked[0]);
+        }
         return Optional.ofNullable(marked[0]);
     }
 
@@ -82,5 +108,15 @@ public class InMemoryNotificationRepository implements NotificationRepository {
         copy.setCreatedAt(source.getCreatedAt());
         copy.setReadAt(source.getReadAt());
         return copy;
+    }
+
+    private void persist(Notification notification) {
+        if (persistenceStore != null) {
+            persistenceStore.save(
+                    RECORD_TYPE,
+                    notification.getRecipientId() + ":"
+                            + notification.getNotificationId(),
+                    notification);
+        }
     }
 }
